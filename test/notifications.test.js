@@ -1,0 +1,208 @@
+const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const { afterEach, test } = require('node:test');
+const notifications = require('../src/notifications');
+
+const providerEnvironment = [
+  'RESEND_API_KEY',
+  'EMAIL_FROM',
+  'TWILIO_ACCOUNT_SID',
+  'TWILIO_AUTH_TOKEN',
+  'TWILIO_FROM_NUMBER'
+];
+const previousEnvironment = new Map(
+  providerEnvironment.map((name) => [name, process.env[name]])
+);
+const originalFetch = global.fetch;
+const originalConsoleError = console.error;
+
+afterEach(() => {
+  for (const [name, value] of previousEnvironment) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+  global.fetch = originalFetch;
+  console.error = originalConsoleError;
+});
+
+const disableProviders = () => {
+  for (const name of providerEnvironment) delete process.env[name];
+};
+
+const configureEmail = () => {
+  process.env.RESEND_API_KEY = 're_test_key_for_unit_tests';
+  process.env.EMAIL_FROM = 'Propinet Test <notifications@example.test>';
+};
+
+const configureSms = () => {
+  process.env.TWILIO_ACCOUNT_SID = `AC${'a'.repeat(32)}`;
+  process.env.TWILIO_AUTH_TOKEN = 'twilio-test-token';
+  process.env.TWILIO_FROM_NUMBER = '+15005550006';
+};
+
+const enquiry = {
+  listing: {
+    title: 'Test listing',
+    location: 'Test City',
+    contact_phone: '08012345678',
+    is_sample: 0
+  },
+  ownerEmail: 'owner@example.test',
+  sender: { name: 'Test Buyer', email: 'buyer@example.test' },
+  message: 'Please arrange a viewing.'
+};
+
+test('development can run without notification credentials and reports disabled providers', async () => {
+  disableProviders();
+  global.fetch = async () => {
+    throw new Error('Provider request should not be made');
+  };
+
+  assert.deepEqual(notifications.getNotificationStatus(), {
+    emailConfigured: false,
+    smsConfigured: false
+  });
+  const results = await notifications.sendEnquiryNotifications(enquiry);
+  assert.deepEqual(results.map(({ channel, status }) => [channel, status]), [
+    ['email', 'disabled'],
+    ['email', 'disabled'],
+    ['sms', 'disabled']
+  ]);
+  assert.match(notifications.notificationSummary('Enquiry saved.', results), /Email notification not configured/);
+  assert.match(notifications.notificationSummary('Enquiry saved.', results), /SMS notification not configured/);
+});
+
+test('checked-in environment placeholders are not treated as provider credentials', () => {
+  process.env.RESEND_API_KEY = 'replace-with-your-resend-api-key';
+  process.env.EMAIL_FROM = 'Propinet Global <notifications@your-verified-domain.com>';
+  process.env.TWILIO_ACCOUNT_SID = 'replace-with-your-twilio-account-sid';
+  process.env.TWILIO_AUTH_TOKEN = 'replace-with-your-twilio-auth-token';
+  process.env.TWILIO_FROM_NUMBER = 'replace-with-your-twilio-sender-number-in-e164-format';
+
+  assert.deepEqual(notifications.getNotificationStatus(), {
+    emailConfigured: false,
+    smsConfigured: false
+  });
+});
+
+test('Resend receives enquiry emails without exposing credentials in the result', async () => {
+  disableProviders();
+  configureEmail();
+  const requests = [];
+  global.fetch = async (url, options) => {
+    requests.push({ url, options });
+    return { ok: true, status: 200 };
+  };
+
+  const results = await notifications.sendEnquiryNotifications(enquiry);
+  assert.deepEqual(results.slice(0, 2), [
+    { channel: 'email', status: 'sent' },
+    { channel: 'email', status: 'sent' }
+  ]);
+  assert.equal(requests.length, 2);
+  assert.ok(requests.every(({ url }) => url === 'https://api.resend.com/emails'));
+  assert.ok(requests.every(({ options }) => options.headers.Authorization === 'Bearer re_test_key_for_unit_tests'));
+  const emails = requests.map(({ options }) => JSON.parse(options.body));
+  assert.deepEqual(emails.map(({ to }) => to), [['owner@example.test'], ['buyer@example.test']]);
+  assert.ok(emails.some(({ text }) => text.includes('Please arrange a viewing.')));
+  assert.equal(JSON.stringify(results).includes('re_test_key_for_unit_tests'), false);
+});
+
+test('Twilio receives normalized E.164 SMS requests', async () => {
+  disableProviders();
+  configureSms();
+  let request;
+  global.fetch = async (url, options) => {
+    request = { url, options };
+    return { ok: true, status: 201 };
+  };
+
+  const result = await notifications.sendEnquiryNotifications(enquiry);
+  assert.deepEqual(result[2], { channel: 'sms', status: 'sent' });
+  assert.equal(
+    request.url,
+    `https://api.twilio.com/2010-04-01/Accounts/${process.env.TWILIO_ACCOUNT_SID}/Messages.json`
+  );
+  assert.equal(
+    request.options.headers.Authorization,
+    `Basic ${Buffer.from(`${process.env.TWILIO_ACCOUNT_SID}:twilio-test-token`).toString('base64')}`
+  );
+  const form = new URLSearchParams(request.options.body);
+  assert.equal(form.get('From'), '+15005550006');
+  assert.equal(form.get('To'), '+2348012345678');
+  assert.match(form.get('Body'), /Test listing/);
+});
+
+test('provider failures are reported without returning provider response contents', async () => {
+  disableProviders();
+  configureEmail();
+  global.fetch = async () => ({
+    ok: false,
+    status: 401,
+    text: async () => 'sensitive provider response'
+  });
+  console.error = () => {};
+
+  const [result] = await notifications.sendEnquiryNotifications(enquiry);
+  assert.deepEqual(result, {
+    channel: 'email',
+    status: 'failed',
+    reason: 'provider_request_failed'
+  });
+});
+
+test('sample listings never send provider messages and phone numbers are normalized safely', async () => {
+  configureEmail();
+  configureSms();
+  let calls = 0;
+  global.fetch = async () => {
+    calls += 1;
+    return { ok: true, status: 200 };
+  };
+
+  const results = await notifications.sendEnquiryNotifications({
+    ...enquiry,
+    listing: { ...enquiry.listing, is_sample: 1 }
+  });
+  assert.deepEqual(results.map(({ status }) => status), ['skipped', 'skipped']);
+  assert.equal(calls, 0);
+  assert.equal(notifications.normalizePhoneNumber('0801 234-5678'), '+2348012345678');
+  assert.equal(notifications.normalizePhoneNumber('not a phone'), null);
+});
+
+test('production requires configured notification providers and a deliverable admin address', () => {
+  const root = process.cwd();
+  const baseEnvironment = {
+    ...process.env,
+    NODE_ENV: 'production',
+    ADMIN_EMAIL: 'admin@propinet.test',
+    EMAIL_FROM: 'Propinet <noreply@propinet.test>',
+    RESEND_API_KEY: 're_test_key',
+    TWILIO_ACCOUNT_SID: `AC${'a'.repeat(32)}`,
+    TWILIO_AUTH_TOKEN: 'unit-test-token',
+    TWILIO_FROM_NUMBER: '+15005550006'
+  };
+
+  const missingSms = spawnSync(
+    process.execPath,
+    ['-e', "require('./src/notifications')"],
+    { cwd: root, env: { ...baseEnvironment, TWILIO_AUTH_TOKEN: '' }, encoding: 'utf8' }
+  );
+  assert.notEqual(missingSms.status, 0);
+  assert.match(missingSms.stderr, /TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, and TWILIO_FROM_NUMBER/);
+
+  const placeholderAdmin = spawnSync(
+    process.execPath,
+    ['-e', "require('./src/notifications')"],
+    { cwd: root, env: { ...baseEnvironment, ADMIN_EMAIL: 'admin@your-domain.com' }, encoding: 'utf8' }
+  );
+  assert.notEqual(placeholderAdmin.status, 0);
+  assert.match(placeholderAdmin.stderr, /deliverable ADMIN_EMAIL/);
+
+  const configured = spawnSync(
+    process.execPath,
+    ['-e', "require('./src/notifications')"],
+    { cwd: root, env: baseEnvironment, encoding: 'utf8' }
+  );
+  assert.equal(configured.status, 0, configured.stderr);
+});

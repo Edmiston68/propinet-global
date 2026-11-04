@@ -1,0 +1,37 @@
+{
+  "name": "propinet-global",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Connecting Properties, People and Professionals.",
+  "main": "server.js",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dev": "node server.js",
+    "start": "NODE_ENV=production node server.js",
+    "build": "node scripts/build-netlify.js",
+    "test": "node --check server.js && node --check src/db.js && node --check src/auth.js && node --check src/notifications.js && node --check src/business.js && node --check app.js && node --check scripts/build-netlify.js && node --test test/*.test.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Edmiston68/propinet-global.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "bugs": {
+    "url": "https://github.com/Edmiston68/propinet-global/issues"
+  },
+  "homepage": "https://github.com/Edmiston68/propinet-global#readme",
+  "dependencies": {
+    "bcryptjs": "^2.4.3",
+    "better-sqlite3": "^11.7.0",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "jsonwebtoken": "^9.0.2",
+    "morgan": "^1.10.0"
+  }
+}

@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#f6f7f2" />
+    <meta name="description" content="Find verified property, connect with trusted professionals, and move your next project forward with PROPINET GLOBAL." />
+    <title>PROPINET GLOBAL | Homes, land and rentals in Nigeria</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="styles.css" />
+    <script src="api-config.js"></script>
+    <script src="app.js" defer></script>
+  </head>
+  <body>
+    <header class="site-header">
+      <a class="brand" href="#home" aria-label="PROPINET GLOBAL home">
+        <span class="brand-mark" aria-hidden="true"><span></span><span></span><span></span><span></span></span>
+        <span class="brand-name">PROPINET <b>GLOBAL</b></span>
+      </a>
+      <nav class="main-nav" aria-label="Main navigation">
+        <a href="#properties" data-nav="buy">Buy</a>
+        <a href="#properties" data-nav="rent">Rent</a>
+        <a href="#services">Develop</a>
+        <a href="#services">Services</a>
+        <button class="mobile-nav-action" data-action="account">Log in / create account</button>
+        <button class="mobile-nav-action" data-action="sell">List a property ↗</button>
+      </nav>
+      <div class="header-actions">
+        <button class="button button-quiet login-trigger" data-action="account">Log in</button>
+        <button class="button button-dark" data-action="sell">List a property <span aria-hidden="true">↗</span></button>
+      </div>
+      <button class="mobile-menu" aria-label="Open menu" aria-expanded="false" data-action="menu"><span></span><span></span></button>
+    </header>
+
+    <main id="home">
+      <section class="hero">
+        <div class="hero-copy">
+          <div class="eyebrow"><span class="eyebrow-dot"></span> HOMES, LAND &amp; RENTALS ACROSS NIGERIA</div>
+          <h1>Find a place<br />to call <em>yours.</em></h1>
+          <p class="hero-tagline">Connecting Properties, People and Professionals.</p>
+          <p class="hero-description">Explore houses and land for sale, find a rental, and speak directly with property contacts on WhatsApp.</p>
+          <div class="hero-trust"><div class="avatar-stack" aria-hidden="true"><span>LA</span><span>AB</span><span>PH</span></div><span><strong>From Lagos to Abuja and beyond.</strong><br />Start your next move right here.</span></div>
+        </div>
+        <div class="hero-visual">
+          <img src="https://images.unsplash.com/photo-1600210492486-724fe5c67fb0?auto=format&fit=crop&w=1400&q=85" alt="Sunlit, contemporary home opening onto a garden" />
+          <div class="visual-caption"><span class="caption-kicker">FIND YOUR NEXT ADDRESS</span><strong>Room for what matters.</strong><span>Thoughtful spaces, better connections.</span></div>
+          <div class="visual-index"><span>01</span><span class="index-line"></span><span>04</span></div>
+        </div>
+        <div class="hero-decoration" aria-hidden="true">P.</div>
+      </section>
+
+      <section class="search-section" aria-label="Search property and services">
+        <div class="search-tabs" role="tablist" aria-label="What are you looking for?">
+          <button class="search-tab active" role="tab" aria-selected="true" data-category="buy">Buy</button>
+          <button class="search-tab" role="tab" aria-selected="false" data-category="rent">Rent</button>
+          <button class="search-tab" role="tab" aria-selected="false" data-category="lease">Lease</button>
+          <button class="search-tab" role="tab" aria-selected="false" data-category="develop">Development</button>
+          <button class="search-tab" role="tab" aria-selected="false" data-category="cleaning">Cleaning</button>
+          <button class="search-tab" role="tab" aria-selected="false" data-category="marketplace">Vehicles, machinery &amp; technicians</button>
+        </div>
+        <form class="search-form" id="searchForm">
+          <label class="search-field location-field">
+            <span class="field-icon" aria-hidden="true">⌖</span>
+            <span class="field-content"><span class="field-label">Location</span><input id="locationSearch" type="search" placeholder="Lagos, Abuja, Port Harcourt..." autocomplete="off" /></span>
+          </label>
+          <label class="search-field type-field">
+            <span class="field-icon type-icon" aria-hidden="true">⌂</span>
+            <span class="field-content"><span class="field-label">Property type</span><select id="propertyType"><option value="">Any property type</option><option>House</option><option>Apartment</option><option>Land</option><option>Commercial</option><option>Professional service</option><option>Vehicle</option><option>Machinery</option></select></span>
+          </label>
+          <label class="search-field price-field">
+            <span class="field-icon naira-icon" aria-hidden="true">₦</span>
+            <span class="field-content"><span class="field-label">Max price</span><select id="priceMax"><option value="">Any price</option><option value="25000000">₦25 million</option><option value="50000000">₦50 million</option><option value="100000000">₦100 million</option><option value="250000000">₦250 million</option><option value="500000000">₦500 million</option></select></span>
+          </label>
+          <button class="search-submit" type="submit"><span aria-hidden="true">⌕</span> Search</button>
+        </form>
+        <p class="search-hint"><span aria-hidden="true">✳</span> Sample listings are illustrative only. Confirm all details and documents before you pay.</p>
+      </section>
+
+      <section class="listings-section page-section" id="properties">
+        <div class="section-heading">
+          <div><span class="section-kicker">A GOOD PLACE TO START</span><h2 id="listingHeading">Places worth a closer look</h2><p id="listingSubheading">A few thoughtful finds, selected for you.</p></div>
+          <div class="listing-controls"><span id="resultCount" class="result-count"></span><label class="sort-control"><span class="sr-only">Sort listings</span><select id="sortListings"><option value="featured">Featured</option><option value="price-low">Price: low to high</option><option value="price-high">Price: high to low</option></select></label></div>
+        </div>
+        <div class="listing-grid" id="listingGrid" aria-live="polite"></div>
+        <p class="sample-disclaimer">Listings, images, prices and contact numbers shown here are sample content, not live offers. Verify ownership, title documents, fees and availability independently.</p>
+        <div class="empty-state" id="emptyState" hidden><span class="empty-icon">⌕</span><h3>No exact matches, just yet.</h3><p>Try a nearby location or broaden your search. The right fit can be one filter away.</p><button class="button button-outline" data-action="clear-search">Clear filters</button></div>
+        <div class="section-footer"><span>Good moves begin with good information.</span><button class="text-link" data-action="report">Report a listing concern <span aria-hidden="true">↗</span></button></div>
+      </section>
+
+      <section class="services-section" id="services">
+        <div class="services-inner">
+          <div class="services-intro"><span class="section-kicker">MORE THAN A MARKETPLACE</span><h2>One network.<br /><em>Every next step.</em></h2><p>From finding a front door to breaking ground, connect with the people who make progress possible.</p><button class="button button-light" data-action="sell">Share an opportunity <span aria-hidden="true">↗</span></button></div>
+          <div class="service-list">
+            <button class="service-row" data-category="buy"><span class="service-number">01</span><span class="service-main"><strong>Find a property</strong><small>Homes, land and commercial listings</small></span><span class="service-arrow">↗</span></button>
+            <button class="service-row" data-category="rent"><span class="service-number">02</span><span class="service-main"><strong>Rent or lease</strong><small>Spaces and agreements that fit your plans</small></span><span class="service-arrow">↗</span></button>
+            <button class="service-row" data-category="develop"><span class="service-number">03</span><span class="service-main"><strong>Build something</strong><small>Architects, engineers and construction teams</small></span><span class="service-arrow">↗</span></button>
+            <button class="service-row" data-category="cleaning"><span class="service-number">04</span><span class="service-main"><strong>Find cleaning services</strong><small>Register a cleaning business or request a service</small></span><span class="service-arrow">↗</span></button>
+            <button class="service-row" data-category="marketplace"><span class="service-number">05</span><span class="service-main"><strong>Keep things moving</strong><small>Vehicle and machinery owners, mechanics and technicians</small></span><span class="service-arrow">↗</span></button>
+          </div>
+        </div>
+      </section>
+
+      <section class="business-tools page-section" aria-label="Investment and investor community">
+        <div class="section-heading">
+          <div><span class="section-kicker">INVEST WITH BETTER INFORMATION</span><h2>Explore opportunities together.</h2><p>Review disclosures, build investor communities, and set alerts. No payments or investments are processed here.</p></div>
+        </div>
+        <div class="business-actions">
+          <button class="button button-dark" data-action="investments">Browse investment opportunities</button>
+          <button class="button button-outline" data-action="investment-create">Submit an opportunity</button>
+          <button class="button button-outline" data-action="groups">Investor groups</button>
+          <button class="button button-outline" data-action="investor-alerts">Investor alerts</button>
+          <button class="button button-outline" data-action="list-cleaning">List cleaning service</button>
+          <button class="button button-outline" data-action="list-professional">List as builder or engineer</button>
+          <button class="button button-outline" data-action="list-mechanic">List as mechanic or technician</button>
+          <button class="button button-outline" data-action="list-vehicle">List a vehicle or machine</button>
+        </div>
+        <p class="dialog-footnote">External opportunities are published only after administrator review and include source attribution. Investment products can involve loss; verify legal terms and risks independently.</p>
+      </section>
+
+      <section class="trust-section" id="about">
+        <div class="trust-top"><span class="section-kicker">BUILT ON BETTER CONNECTIONS</span><span class="trust-note">Clear information. Real people.<br />A little more confidence at every step.</span></div>
+        <div class="trust-grid">
+          <article class="trust-item"><span class="trust-icon verify-icon">✓</span><h3>Verified, not just listed.</h3><p>Listings marked verified are reviewed by our team for ownership and details.</p></article>
+          <article class="trust-item"><span class="trust-icon people-icon">◎</span><h3>People in your corner.</h3><p>Connect directly with owners, agents and professionals who know the work.</p></article>
+          <article class="trust-item"><span class="trust-icon move-icon">↗</span><h3>More room to move.</h3><p>Bring property, development and service needs together in one place.</p></article>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="footer-main"><a class="brand footer-brand" href="#home"><span class="brand-mark" aria-hidden="true"><span></span><span></span><span></span><span></span></span><span class="brand-name">PROPINET <b>GLOBAL</b></span></a><p>Connecting Properties, People and Professionals.</p><span class="footer-location">A global network for what’s next.</span></div>
+      <div class="footer-links"><div><span class="footer-label">EXPLORE</span><a href="#properties" data-nav="buy">Buy property</a><a href="#properties" data-nav="rent">Rent &amp; lease</a><a href="#services">Development</a></div><div><span class="footer-label">GET CONNECTED</span><button data-action="account">Create an account</button><button data-action="sell">List an opportunity</button><button data-action="admin">Admin portal</button></div></div>
+      <div class="footer-bottom"><span>© <span id="year"></span> PROPINET GLOBAL</span><span>Some listings are illustrative sample content.</span></div>
+    </footer>
+
+    <dialog class="app-dialog" id="appDialog" aria-label="PROPINET GLOBAL dialog"><div id="dialogContent"></div></dialog>
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  </body>
+</html>

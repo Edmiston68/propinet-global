@@ -1,0 +1,601 @@
+const express = require('express');
+const db = require('./db');
+const { requireAuth, requireAdmin } = require('./auth');
+const {
+  notificationSummary,
+  sendUserEmailNotification
+} = require('./notifications');
+
+const router = express.Router();
+const investmentTypes = new Set(['equity', 'rental-income', 'development', 'land', 'other']);
+const investorAlertTypes = new Set([...investmentTypes, 'property']);
+const cleanString = (value, maxLength) => (
+  typeof value === 'string' ? value.trim().slice(0, maxLength) : ''
+);
+const parseOptionalAmount = (value) => {
+  if (value === '' || value == null) return null;
+  const amount = Number(value);
+  return Number.isSafeInteger(amount) && amount >= 0 ? amount : NaN;
+};
+const isMember = (groupId, userId) => Boolean(db.prepare(
+  'SELECT 1 FROM investor_group_members WHERE group_id = ? AND user_id = ?'
+).get(groupId, userId));
+
+const safeOpportunity = (row) => ({
+  id: row.id,
+  title: row.title,
+  description: row.description,
+  location: row.location,
+  investmentType: row.investment_type,
+  minimumInvestment: row.minimum_investment,
+  targetAmount: row.target_amount,
+  expectedReturn: row.expected_return,
+  riskDisclosure: row.risk_disclosure,
+  sourceName: row.source_name,
+  sourceUrl: row.source_url,
+  sourceVerified: Boolean(row.source_verified),
+  external: Boolean(row.is_external),
+  status: row.status,
+  createdAt: row.created_at
+});
+
+const sendOpportunityAlerts = async (opportunity) => {
+  const subscribers = db.prepare(`
+    SELECT u.email, p.locations, p.investment_types, p.minimum_investment, p.maximum_investment
+    FROM investor_alert_preferences p
+    INNER JOIN users u ON u.id = p.user_id
+    WHERE p.email_enabled = 1
+  `).all();
+  const matching = subscribers.filter((subscriber) => {
+    const locations = subscriber.locations.split(',').map((value) => value.trim().toLowerCase()).filter(Boolean);
+    const types = subscriber.investment_types.split(',').map((value) => value.trim()).filter(Boolean);
+    return (!locations.length || locations.some((location) => opportunity.location.toLowerCase().includes(location)))
+      && (!types.length || types.includes(opportunity.investmentType))
+      && (subscriber.minimum_investment == null || opportunity.minimumInvestment >= subscriber.minimum_investment)
+      && (subscriber.maximum_investment == null || opportunity.minimumInvestment <= subscriber.maximum_investment);
+  });
+  const notifications = await Promise.all(matching.map((subscriber) => sendUserEmailNotification({
+    email: subscriber.email,
+    subject: `New verified property investment: ${opportunity.title}`,
+    text: [
+      `A verified property investment opportunity matching your alerts is available: ${opportunity.title}.`,
+      '',
+      `Location: ${opportunity.location}`,
+      `Minimum investment: ${opportunity.minimumInvestment.toLocaleString('en-NG')} NGN`,
+      `Source: ${opportunity.sourceName || 'PROPINET GLOBAL'}`,
+      opportunity.sourceUrl ? `Source details: ${opportunity.sourceUrl}` : '',
+      '',
+      'This notice is informational only. Review all documents, risks, fees, and legal terms independently. No investment or payment is made through this email.'
+    ].filter(Boolean).join('\n')
+  })));
+  return { matchedInvestors: matching.length, notifications };
+};
+
+const sendPropertyAlerts = async (listing) => {
+  const subscribers = db.prepare(`
+    SELECT u.email, p.locations, p.minimum_investment, p.maximum_investment
+    FROM investor_alert_preferences p
+    INNER JOIN users u ON u.id = p.user_id
+    WHERE p.email_enabled = 1 AND instr(',' || p.investment_types || ',', ',property,') > 0
+  `).all();
+  const matching = subscribers.filter((subscriber) => {
+    const locations = subscriber.locations.split(',').map((value) => value.trim().toLowerCase()).filter(Boolean);
+    return (!locations.length || locations.some((location) => listing.location.toLowerCase().includes(location)))
+      && (subscriber.minimum_investment == null || listing.price >= subscriber.minimum_investment)
+      && (subscriber.maximum_investment == null || listing.price <= subscriber.maximum_investment);
+  });
+  const notifications = await Promise.all(matching.map((subscriber) => sendUserEmailNotification({
+    email: subscriber.email,
+    subject: `New reviewed property listing: ${listing.title}`,
+    text: [
+      `A reviewed external property listing matching your alerts is available: ${listing.title}.`,
+      '',
+      `Type: ${listing.type}`,
+      `Location: ${listing.location}`,
+      `Price: ${listing.price.toLocaleString('en-NG')} ${listing.currency || 'NGN'}`,
+      `Source: ${listing.source_name}`,
+      `Source details: ${listing.source_url}`,
+      '',
+      'Verify ownership, current availability, fees, and legal documents directly with the source. This is not a property transaction, offer to invest, or payment.'
+    ].join('\n')
+  })));
+  return { matchedInvestors: matching.length, notifications };
+};
+
+router.get('/investment-opportunities', (_req, res) => {
+  const rows = db.prepare(`
+    SELECT * FROM investment_opportunities
+    WHERE status = 'active' AND (is_external = 0 OR source_verified = 1)
+    ORDER BY created_at DESC
+  `).all();
+  res.json({ opportunities: rows.map(safeOpportunity) });
+});
+
+router.post('/investment-opportunities', requireAuth, (req, res) => {
+  const { title, description, location, investmentType, minimumInvestment, targetAmount, expectedReturn, riskDisclosure } = req.body || {};
+  const minimum = parseOptionalAmount(minimumInvestment);
+  const target = parseOptionalAmount(targetAmount);
+  if (
+    !cleanString(title, 120) ||
+    !cleanString(description, 3000) ||
+    !cleanString(location, 160) ||
+    !investmentTypes.has(investmentType) ||
+    !Number.isSafeInteger(minimum) ||
+    minimum < 1 ||
+    Number.isNaN(target) ||
+    (target != null && target < minimum) ||
+    !cleanString(riskDisclosure, 2000)
+  ) {
+    return res.status(400).json({ message: 'Provide a title, description, location, supported investment type, valid amounts, and risk disclosure.' });
+  }
+  const result = db.prepare(`
+    INSERT INTO investment_opportunities (
+      title, description, location, investment_type, minimum_investment,
+      target_amount, expected_return, risk_disclosure, owner_id
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    cleanString(title, 120),
+    cleanString(description, 3000),
+    cleanString(location, 160),
+    investmentType,
+    minimum,
+    target,
+    cleanString(expectedReturn, 160),
+    cleanString(riskDisclosure, 2000),
+    req.user.sub
+  );
+  res.status(201).json({
+    opportunity: safeOpportunity(db.prepare('SELECT * FROM investment_opportunities WHERE id = ?').get(result.lastInsertRowid)),
+    message: 'Opportunity submitted for review. It is not published or accepting funds yet.'
+  });
+});
+
+router.post('/investment-opportunities/:id/interest', requireAuth, (req, res) => {
+  const opportunityId = Number(req.params.id);
+  const opportunity = db.prepare(`
+    SELECT id FROM investment_opportunities
+    WHERE id = ? AND status = 'active' AND (is_external = 0 OR source_verified = 1)
+  `).get(opportunityId);
+  if (!opportunity) return res.status(404).json({ message: 'Verified opportunity not found.' });
+  try {
+    db.prepare(`
+      INSERT INTO investment_interests (opportunity_id, user_id, message)
+      VALUES (?, ?, ?)
+    `).run(opportunityId, req.user.sub, cleanString(req.body?.message, 1000));
+  } catch (error) {
+    if (error.code === 'SQLITE_CONSTRAINT_UNIQUE') {
+      return res.status(409).json({ message: 'You have already registered interest in this opportunity.' });
+    }
+    throw error;
+  }
+  res.status(201).json({
+    message: 'Your interest was recorded. No funds, investment, or payment were made.'
+  });
+});
+
+router.get('/investor-alerts', requireAuth, (req, res) => {
+  const preferences = db.prepare(
+    'SELECT * FROM investor_alert_preferences WHERE user_id = ?'
+  ).get(req.user.sub);
+  res.json({
+    alerts: preferences ? {
+      locations: preferences.locations ? preferences.locations.split(',') : [],
+      investmentTypes: preferences.investment_types ? preferences.investment_types.split(',') : [],
+      minimumInvestment: preferences.minimum_investment,
+      maximumInvestment: preferences.maximum_investment,
+      emailEnabled: Boolean(preferences.email_enabled)
+    } : {
+      locations: [],
+      investmentTypes: [],
+      minimumInvestment: null,
+      maximumInvestment: null,
+      emailEnabled: true
+    }
+  });
+});
+
+router.put('/investor-alerts', requireAuth, (req, res) => {
+  const locations = Array.isArray(req.body?.locations)
+    ? [...new Set(req.body.locations.map((value) => cleanString(value, 80).toLowerCase()).filter(Boolean))].slice(0, 20)
+    : null;
+  const types = Array.isArray(req.body?.investmentTypes)
+    ? [...new Set(req.body.investmentTypes.filter((value) => investorAlertTypes.has(value)))].slice(0, investorAlertTypes.size)
+    : null;
+  const minimum = parseOptionalAmount(req.body?.minimumInvestment);
+  const maximum = parseOptionalAmount(req.body?.maximumInvestment);
+  if (
+    !locations || !types ||
+    Number.isNaN(minimum) || Number.isNaN(maximum) ||
+    (minimum != null && maximum != null && minimum > maximum) ||
+    typeof req.body?.emailEnabled !== 'boolean'
+  ) {
+    return res.status(400).json({ message: 'Provide valid locations, investment types, amount limits, and email alert preference.' });
+  }
+  db.prepare(`
+    INSERT INTO investor_alert_preferences (
+      user_id, locations, investment_types, minimum_investment, maximum_investment, email_enabled, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+    ON CONFLICT(user_id) DO UPDATE SET
+      locations = excluded.locations,
+      investment_types = excluded.investment_types,
+      minimum_investment = excluded.minimum_investment,
+      maximum_investment = excluded.maximum_investment,
+      email_enabled = excluded.email_enabled,
+      updated_at = CURRENT_TIMESTAMP
+  `).run(
+    req.user.sub,
+    locations.join(','),
+    types.join(','),
+    minimum,
+    maximum,
+    req.body.emailEnabled ? 1 : 0
+  );
+  res.json({ message: 'Investor alert preferences saved.' });
+});
+
+router.post('/admin/investment-opportunities/:id/verify', requireAuth, requireAdmin, async (req, res) => {
+  const opportunityId = Number(req.params.id);
+  const opportunity = db.prepare('SELECT * FROM investment_opportunities WHERE id = ?').get(opportunityId);
+  if (!opportunity) return res.status(404).json({ message: 'Opportunity not found.' });
+  if (opportunity.is_external && (!opportunity.source_name || !opportunity.source_url)) {
+    return res.status(400).json({ message: 'An external opportunity must include its named source and source URL.' });
+  }
+  db.prepare(`
+    UPDATE investment_opportunities
+    SET status = 'active', source_verified = CASE WHEN is_external = 1 THEN 1 ELSE source_verified END,
+      updated_at = CURRENT_TIMESTAMP
+    WHERE id = ?
+  `).run(opportunityId);
+  const published = safeOpportunity(
+    db.prepare('SELECT * FROM investment_opportunities WHERE id = ?').get(opportunityId)
+  );
+  const alertResult = await sendOpportunityAlerts(published);
+  res.json({
+    matchedInvestors: alertResult.matchedInvestors,
+    notifications: alertResult.notifications,
+    message: notificationSummary('Opportunity reviewed and published.', alertResult.notifications)
+  });
+});
+
+router.post('/admin/external-investment-opportunities', requireAuth, requireAdmin, async (req, res) => {
+  const body = req.body || {};
+  const title = cleanString(body.title, 120);
+  const description = cleanString(body.description, 3000);
+  const location = cleanString(body.location, 160);
+  const sourceName = cleanString(body.sourceName, 120);
+  const sourceUrl = cleanString(body.sourceUrl, 500);
+  const investmentType = body.investmentType;
+  const minimum = parseOptionalAmount(body.minimumInvestment);
+  const target = parseOptionalAmount(body.targetAmount);
+  const riskDisclosure = cleanString(body.riskDisclosure, 2000);
+  let parsedSourceUrl;
+  try {
+    parsedSourceUrl = new URL(sourceUrl);
+  } catch {
+    parsedSourceUrl = null;
+  }
+  if (
+    !title || !description || !location || !sourceName ||
+    !parsedSourceUrl || parsedSourceUrl.protocol !== 'https:' ||
+    parsedSourceUrl.username || parsedSourceUrl.password ||
+    !investmentTypes.has(investmentType) ||
+    !Number.isSafeInteger(minimum) || minimum < 1 ||
+    Number.isNaN(target) || (target != null && target < minimum) || !riskDisclosure ||
+    parsedSourceUrl.username || parsedSourceUrl.password
+  ) {
+    return res.status(400).json({ message: 'Provide the opportunity details, valid amounts, risk disclosure, named source, and HTTPS source URL.' });
+  }
+  const result = db.prepare(`
+    INSERT INTO investment_opportunities (
+      title, description, location, investment_type, minimum_investment, target_amount,
+      expected_return, risk_disclosure, source_name, source_url, source_verified,
+      is_external, status, owner_id
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, 'active', ?)
+  `).run(
+    title, description, location, investmentType, minimum, target,
+    cleanString(body.expectedReturn, 160), riskDisclosure, sourceName,
+    parsedSourceUrl.toString(), req.user.sub
+  );
+  const opportunity = safeOpportunity(
+    db.prepare('SELECT * FROM investment_opportunities WHERE id = ?').get(result.lastInsertRowid)
+  );
+  const alertResult = await sendOpportunityAlerts(opportunity);
+  res.status(201).json({
+    opportunity,
+    matchedInvestors: alertResult.matchedInvestors,
+    notifications: alertResult.notifications,
+    message: notificationSummary('Reviewed external opportunity published.', alertResult.notifications)
+  });
+});
+
+router.post('/admin/external-property-listings', requireAuth, requireAdmin, async (req, res) => {
+  const body = req.body || {};
+  const title = cleanString(body.title, 120);
+  const type = body.type;
+  const propertyType = cleanString(body.propertyType, 100);
+  const location = cleanString(body.location, 160);
+  const description = cleanString(body.description, 3000);
+  const sourceName = cleanString(body.sourceName, 120);
+  const sourceUrl = cleanString(body.sourceUrl, 500);
+  const price = parseOptionalAmount(body.price);
+  let parsedSourceUrl;
+  try {
+    parsedSourceUrl = new URL(sourceUrl);
+  } catch {
+    parsedSourceUrl = null;
+  }
+  if (
+    !title || !['sale', 'rent', 'lease'].includes(type) || !propertyType ||
+    !location || !description || !sourceName || !parsedSourceUrl ||
+    parsedSourceUrl.protocol !== 'https:' || !Number.isSafeInteger(price) || price < 1
+  ) {
+    return res.status(400).json({ message: 'Provide a property title, sale/rent/lease type, property type, location, positive price, description, named source, and HTTPS source URL.' });
+  }
+  const result = db.prepare(`
+    INSERT INTO listings (
+      title, type, property_type, location, price, currency, description, image_url,
+      contact_name, contact_phone, size, owner_id, status, is_verified, is_featured,
+      is_external, source_name, source_url
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, 'active', 1, 0, 1, ?, ?)
+  `).run(
+    title,
+    type,
+    propertyType,
+    location,
+    price,
+    cleanString(body.currency, 3) || 'NGN',
+    description,
+    cleanString(body.image, 500),
+    sourceName,
+    cleanString(body.size, 100),
+    req.user.sub,
+    sourceName,
+    parsedSourceUrl.toString()
+  );
+  const listing = db.prepare('SELECT * FROM listings WHERE id = ?').get(result.lastInsertRowid);
+  db.prepare(`
+    INSERT INTO admin_audit_log (actor_id, action, details)
+    VALUES (?, ?, ?)
+  `).run(req.user.sub, 'external_property_reviewed', JSON.stringify({
+    listingId: listing.id,
+    sourceName,
+    sourceUrl: parsedSourceUrl.toString()
+  }));
+  const alertResult = await sendPropertyAlerts(listing);
+  res.status(201).json({
+    listing: {
+      id: listing.id,
+      title: listing.title,
+      type: listing.type,
+      propertyType: listing.property_type,
+      location: listing.location,
+      price: Number(listing.price),
+      currency: listing.currency,
+      sourceName: listing.source_name,
+      sourceUrl: listing.source_url,
+      external: true,
+      sourceVerified: true,
+      verified: true,
+      sample: false
+    },
+    matchedInvestors: alertResult.matchedInvestors,
+    notifications: alertResult.notifications,
+    message: notificationSummary('Reviewed external property listing published.', alertResult.notifications)
+  });
+});
+
+router.get('/investor-groups', requireAuth, (req, res) => {
+  const groups = db.prepare(`
+    SELECT g.id, g.name, g.description, g.focus, g.location, g.owner_id, g.created_at,
+      u.name AS owner_name, COUNT(m.user_id) AS member_count,
+      MAX(CASE WHEN m.user_id = ? THEN 1 ELSE 0 END) AS is_member
+    FROM investor_groups g
+    INNER JOIN users u ON u.id = g.owner_id
+    LEFT JOIN investor_group_members m ON m.group_id = g.id
+    WHERE g.status = 'active'
+    GROUP BY g.id
+    ORDER BY g.created_at DESC
+  `).all(req.user.sub);
+  res.json({ groups });
+});
+
+router.post('/investor-groups', requireAuth, (req, res) => {
+  const name = cleanString(req.body?.name, 100);
+  const description = cleanString(req.body?.description, 2000);
+  const focus = cleanString(req.body?.focus, 100);
+  const location = cleanString(req.body?.location, 120);
+  if (!name || !description || !focus) {
+    return res.status(400).json({ message: 'Group name, focus, and description are required.' });
+  }
+  const createGroup = db.transaction(() => {
+    const result = db.prepare(`
+      INSERT INTO investor_groups (name, description, focus, location, owner_id)
+      VALUES (?, ?, ?, ?, ?)
+    `).run(name, description, focus, location, req.user.sub);
+    db.prepare(`
+      INSERT INTO investor_group_members (group_id, user_id, role)
+      VALUES (?, ?, 'owner')
+    `).run(result.lastInsertRowid, req.user.sub);
+    return result.lastInsertRowid;
+  });
+  const groupId = createGroup();
+  res.status(201).json({ group: { id: groupId }, message: 'Investor group created.' });
+});
+
+router.post('/investor-groups/:id/join', requireAuth, (req, res) => {
+  const groupId = Number(req.params.id);
+  const group = db.prepare("SELECT id FROM investor_groups WHERE id = ? AND status = 'active'").get(groupId);
+  if (!group) return res.status(404).json({ message: 'Investor group not found.' });
+  const result = db.prepare(`
+    INSERT OR IGNORE INTO investor_group_members (group_id, user_id)
+    VALUES (?, ?)
+  `).run(groupId, req.user.sub);
+  res.status(result.changes ? 201 : 200).json({
+    joined: true,
+    message: result.changes ? 'You joined the investor group.' : 'You are already a group member.'
+  });
+});
+
+router.get('/investor-groups/:id', requireAuth, (req, res) => {
+  const groupId = Number(req.params.id);
+  const group = db.prepare(`
+    SELECT g.*, u.name AS owner_name FROM investor_groups g
+    INNER JOIN users u ON u.id = g.owner_id
+    WHERE g.id = ? AND g.status = 'active'
+  `).get(groupId);
+  if (!group) return res.status(404).json({ message: 'Investor group not found.' });
+  if (!isMember(groupId, req.user.sub)) return res.status(403).json({ message: 'Join this group to view its discussions and proposals.' });
+  const posts = db.prepare(`
+    SELECT p.id, p.body, p.created_at, u.name AS author_name
+    FROM investor_group_posts p INNER JOIN users u ON u.id = p.user_id
+    WHERE p.group_id = ? ORDER BY p.created_at
+  `).all(groupId);
+  const proposals = db.prepare(`
+    SELECT p.id, p.title, p.description, p.amount, p.status, p.closes_at, p.created_at,
+      p.author_id,
+      u.name AS author_name,
+      SUM(CASE WHEN v.vote = 'support' THEN 1 ELSE 0 END) AS support_votes,
+      SUM(CASE WHEN v.vote = 'oppose' THEN 1 ELSE 0 END) AS oppose_votes,
+      MAX(CASE WHEN v.user_id = ? THEN v.vote ELSE NULL END) AS my_vote
+    FROM investor_group_proposals p
+    INNER JOIN users u ON u.id = p.author_id
+    LEFT JOIN investor_group_votes v ON v.proposal_id = p.id
+    WHERE p.group_id = ? GROUP BY p.id ORDER BY p.created_at DESC
+  `).all(req.user.sub, groupId);
+  res.json({ group, posts, proposals });
+});
+
+router.post('/investor-groups/:id/posts', requireAuth, (req, res) => {
+  const groupId = Number(req.params.id);
+  const body = cleanString(req.body?.body, 2000);
+  if (!body) return res.status(400).json({ message: 'Discussion message is required.' });
+  if (!isMember(groupId, req.user.sub)) return res.status(403).json({ message: 'Join the group before posting.' });
+  const result = db.prepare(`
+    INSERT INTO investor_group_posts (group_id, user_id, body) VALUES (?, ?, ?)
+  `).run(groupId, req.user.sub, body);
+  res.status(201).json({ post: { id: result.lastInsertRowid, body }, message: 'Discussion post added.' });
+});
+
+router.post('/investor-groups/:id/proposals', requireAuth, (req, res) => {
+  const groupId = Number(req.params.id);
+  const title = cleanString(req.body?.title, 140);
+  const description = cleanString(req.body?.description, 3000);
+  const amount = parseOptionalAmount(req.body?.amount);
+  if (!title || !description || Number.isNaN(amount)) {
+    return res.status(400).json({ message: 'Proposal title and description are required; amount must be a non-negative number.' });
+  }
+  if (!isMember(groupId, req.user.sub)) return res.status(403).json({ message: 'Join the group before proposing an investment.' });
+  const result = db.prepare(`
+    INSERT INTO investor_group_proposals (group_id, author_id, title, description, amount)
+    VALUES (?, ?, ?, ?, ?)
+  `).run(groupId, req.user.sub, title, description, amount);
+  res.status(201).json({ proposal: { id: result.lastInsertRowid }, message: 'Proposal opened for group discussion and voting.' });
+});
+
+router.post('/investor-group-proposals/:id/vote', requireAuth, (req, res) => {
+  const proposalId = Number(req.params.id);
+  const vote = req.body?.vote;
+  if (!['support', 'oppose'].includes(vote)) return res.status(400).json({ message: 'Vote must be support or oppose.' });
+  const proposal = db.prepare(`
+    SELECT p.id, p.group_id, p.status, p.closes_at FROM investor_group_proposals p
+    WHERE p.id = ?
+  `).get(proposalId);
+  if (!proposal) return res.status(404).json({ message: 'Proposal not found.' });
+  if (!isMember(proposal.group_id, req.user.sub)) return res.status(403).json({ message: 'Only group members can vote.' });
+  if (proposal.status !== 'open' || (proposal.closes_at && Date.parse(proposal.closes_at) <= Date.now())) {
+    return res.status(409).json({ message: 'Voting on this proposal is closed.' });
+  }
+  db.prepare(`
+    INSERT INTO investor_group_votes (proposal_id, user_id, vote)
+    VALUES (?, ?, ?)
+    ON CONFLICT(proposal_id, user_id) DO UPDATE SET
+      vote = excluded.vote, updated_at = CURRENT_TIMESTAMP
+  `).run(proposalId, req.user.sub, vote);
+  res.json({ vote, message: 'Your vote was recorded.' });
+});
+
+router.post('/investor-group-proposals/:id/close', requireAuth, (req, res) => {
+  const proposalId = Number(req.params.id);
+  const proposal = db.prepare(`
+    SELECT p.id, p.group_id, p.author_id, p.status, g.owner_id
+    FROM investor_group_proposals p
+    INNER JOIN investor_groups g ON g.id = p.group_id
+    WHERE p.id = ?
+  `).get(proposalId);
+  if (!proposal) return res.status(404).json({ message: 'Proposal not found.' });
+  if (req.user.sub !== proposal.author_id && req.user.sub !== proposal.owner_id) {
+    return res.status(403).json({ message: 'Only the proposal author or group owner can close voting.' });
+  }
+  if (proposal.status !== 'open') return res.status(409).json({ message: 'Voting is already closed.' });
+  db.prepare("UPDATE investor_group_proposals SET status = 'closed' WHERE id = ?").run(proposalId);
+  res.json({ message: 'Voting closed. The result is a group preference, not an investment transaction.' });
+});
+
+router.post('/cleaning-requests', requireAuth, (req, res) => {
+  const listingId = Number(req.body?.listingId);
+  const location = cleanString(req.body?.location, 160);
+  const details = cleanString(req.body?.details, 2000);
+  const requestedDate = cleanString(req.body?.requestedDate, 10);
+  const listing = db.prepare(`
+    SELECT id FROM listings WHERE id = ? AND type = 'cleaning' AND status = 'active'
+  `).get(listingId);
+  if (!listing) return res.status(404).json({ message: 'Active cleaning service listing not found.' });
+  const parsedDate = requestedDate && /^\d{4}-\d{2}-\d{2}$/.test(requestedDate)
+    ? new Date(`${requestedDate}T00:00:00.000Z`)
+    : null;
+  const validDate = !requestedDate || (
+    parsedDate &&
+    parsedDate.toISOString().slice(0, 10) === requestedDate &&
+    parsedDate.getTime() >= Date.parse(new Date().toISOString().slice(0, 10))
+  );
+  if (!location || !details || !validDate) {
+    return res.status(400).json({ message: 'Provide a service location, request details, and a valid optional date.' });
+  }
+  const result = db.prepare(`
+    INSERT INTO cleaning_service_requests (listing_id, requester_id, requested_date, location, details)
+    VALUES (?, ?, ?, ?, ?)
+  `).run(listingId, req.user.sub, requestedDate || null, location, details);
+  res.status(201).json({
+    request: { id: result.lastInsertRowid, status: 'requested' },
+    message: 'Service request sent to the cleaner for follow-up. No booking or payment was made.'
+  });
+});
+
+router.get('/cleaning-requests', requireAuth, (req, res) => {
+  const requests = db.prepare(`
+    SELECT r.id, r.listing_id, r.requested_date, r.location, r.details, r.status, r.created_at,
+      r.requester_id, l.owner_id AS provider_id, l.title AS service_title, u.name AS requester_name
+    FROM cleaning_service_requests r
+    INNER JOIN listings l ON l.id = r.listing_id
+    INNER JOIN users u ON u.id = r.requester_id
+    WHERE r.requester_id = ? OR l.owner_id = ?
+    ORDER BY r.created_at DESC
+  `).all(req.user.sub, req.user.sub);
+  res.json({ requests });
+});
+
+router.patch('/cleaning-requests/:id', requireAuth, (req, res) => {
+  const requestId = Number(req.params.id);
+  const status = req.body?.status;
+  if (!['acknowledged', 'declined'].includes(status)) {
+    return res.status(400).json({ message: 'Status must be acknowledged or declined.' });
+  }
+  const request = db.prepare(`
+    SELECT r.id, r.status FROM cleaning_service_requests r
+    INNER JOIN listings l ON l.id = r.listing_id
+    WHERE r.id = ? AND l.owner_id = ?
+  `).get(requestId, req.user.sub);
+  if (!request) return res.status(404).json({ message: 'Service request not found for this provider.' });
+  if (request.status !== 'requested') return res.status(409).json({ message: 'This service request has already been updated.' });
+  db.prepare(`
+    UPDATE cleaning_service_requests SET status = ? WHERE id = ?
+  `).run(status, requestId);
+  res.json({
+    status,
+    message: status === 'acknowledged'
+      ? 'Request acknowledged. Contact the customer to confirm availability and terms; no booking or payment was made.'
+      : 'Request declined.'
+  });
+});
+
+module.exports = router;
