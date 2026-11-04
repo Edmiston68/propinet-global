@@ -37,14 +37,16 @@ For mobile testing, forward port 3000 from the VS Code Ports panel or run the ap
 - Admin authentication middleware and default admin bootstrap
 - SQLite database with users, listings, messages, reports, saved listings and audit logs
 - Investment opportunities with prices, mandatory risk disclosures, member interest records, and admin review
+- Non-binding investment order requests with minimum/target checks, cancellation, admin approval/decline, and email notifications
 - Investor email alert preferences for reviewed opportunities and external property listings
-- Investor groups with membership-gated discussions, proposals, and member voting
+- Investor groups with membership-gated discussions, proposals, and majority-based approval results
 - Cleaner/service-provider listings and service requests with provider acknowledgement or decline
 - Moderated professional profiles for builders, engineers, architects, developers, mechanics, and technicians
 - Admin-reviewed external property listings with source, current price, attribution link, and investor alerts
 - API-backed active listings and property detail refresh
 - Authenticated listing submissions, enquiries, reports, and saved listing actions
 - Enquiries persist with the authenticated sender and listing in SQLite; saved listings are scoped to the signed-in user
+- Account inbox/outbox for listing enquiries; listing owners can mark received enquiries responded or closed and contact senders by email
 - Resend email notifications for listing enquiries, listing submissions, and reports
 - Twilio SMS alerts to listing contacts for new enquiries
 - Admin dashboard, moderation, and user removal actions
@@ -76,9 +78,10 @@ External property/offer entry uses administrator-only API routes (`POST /api/adm
 - Property owners and agents can submit sale, rent, and lease listings; they remain unpublished until an administrator verifies them. Buyers and renters can search listings and contact the listing owner.
 - Developers, builders, engineers, architects, mechanics, technicians, cleaners, vehicle owners, and machinery owners can register and submit moderated service/listing profiles. Clients can browse providers and contact a listing. Cleaner service requests have a stored status; acknowledging one is not a confirmed booking.
 - Users can submit investment opportunities with amounts and risk disclosures. These remain pending until an administrator reviews and publishes them. Members can register interest; the record is not an investment commitment or payment.
-- Investor groups support membership, discussions, proposals, and support/oppose votes. Votes record member preferences only; groups do not custody funds or execute transactions.
+- Investors can submit non-binding order requests against reviewed opportunities. Requests reserve capacity against a stated target while submitted or approved; users can cancel submitted requests, and administrators can approve or decline them. Approval is not an investment allocation, payment, or commitment.
+- Investor groups support membership, discussions, proposals, and support/oppose votes. Closing a vote marks a proposal approved only when support exceeds opposition; ties and proposals with no votes are rejected. Votes record member preferences only; groups do not custody funds or execute transactions.
 - Administrators may add an external property listing or investment opportunity only after manually reviewing its source. External entries keep a source name, HTTPS URL, and current price. The platform does not independently verify title, accuracy, availability, legality, or investment suitability.
-- No payment processor, escrow, property transfer, investment subscription, guaranteed return, external source feed, or automatic source scraping is implemented. External-source imports are an administrator workflow, not a live aggregator. Email alerts require configured Resend credentials and report disabled/failed delivery when unavailable.
+- No payment processor, escrow, property transfer, investment subscription, guaranteed return, external source feed, or automatic source scraping is implemented. Investment order requests and group approvals are non-binding workflow records, not financial transactions. External-source imports are an administrator workflow, not a live aggregator. Email alerts require configured Resend credentials and report disabled/failed delivery when unavailable.
 
 The investment/group features may involve regulated financial activity depending on how they are used. Obtain appropriate legal/compliance advice before offering products or facilitating investments. Required risk disclosures are not a substitute for legal review.
 

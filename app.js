@@ -268,7 +268,7 @@ function openAccount() {
   if (currentUser) {
     openDialog(`<div class="dialog-shell">${dialogHeader("YOUR PROPINET ACCOUNT", "Your profile")}
       <div class="dialog-note">Signed in as <strong>${escapeHtml(currentUser.name)}</strong> · ${escapeHtml(currentUser.email)}</div>
-    <div class="admin-row-actions"><button class="button button-outline" data-action="saved-listings">Saved listings</button><button class="button button-outline" data-action="cleaning-requests">Cleaning service requests</button><button class="button button-dark" data-action="logout">Log out</button></div></div>`);
+    <div class="admin-row-actions"><button class="button button-outline" data-action="saved-listings">Saved listings</button><button class="button button-outline" data-action="enquiries">My enquiries</button><button class="button button-outline" data-action="investment-orders">Investment orders</button><button class="button button-outline" data-action="cleaning-requests">Cleaning service requests</button><button class="button button-dark" data-action="logout">Log out</button></div></div>`);
     return;
   }
   openDialog(`<div class="dialog-shell">${dialogHeader("YOUR NEXT STEP STARTS HERE", "Join the network")}
@@ -347,11 +347,47 @@ function openSavedListings() {
   openDialog(`<div class="dialog-shell">${dialogHeader("YOUR PROPINET ACCOUNT", "Saved listings")}<div class="admin-list">${content}</div></div>`);
 }
 
+async function openInvestmentOrders() {
+  if (!requireLogin("Log in to view your investment order requests.")) return;
+  openDialog(`<div class="dialog-shell">${dialogHeader("YOUR PROPINET ACCOUNT", "Loading investment orders")}<p class="search-hint" role="status">Loading your order requests…</p></div>`);
+  try {
+    const result = await apiRequest("/investment-orders");
+    const content = result.orders.length ? result.orders.map(order => `<div class="admin-row">
+      <div class="admin-row-main"><strong>${escapeHtml(order.opportunityTitle)} · ${escapeHtml(order.status)}</strong>
+        <small>₦${Number(order.amount).toLocaleString("en-NG")} · ${escapeHtml(new Date(order.createdAt).toLocaleString())}${order.message ? `<br />${escapeHtml(order.message)}` : ""}</small>
+      </div>
+      ${order.status === "submitted" ? `<button class="mini-button" data-action="cancel-investment-order" data-id="${order.id}">Cancel request</button>` : ""}
+    </div>`).join("") : '<div class="admin-empty">You have not submitted any investment order requests.</div>';
+    if (dialog.open) openDialog(`<div class="dialog-shell">${dialogHeader("YOUR PROPINET ACCOUNT", "Investment order requests")}
+      <div class="dialog-note">Requests are non-binding and subject to review. An approved request is not an investment allocation. No payment or investment is processed by PROPINET.</div>
+      <div class="admin-list">${content}</div>
+    </div>`);
+  } catch (error) {
+    console.error("Could not load investment orders.", error);
+    if (dialog.open) openDialog(`<div class="dialog-shell">${dialogHeader("YOUR PROPINET ACCOUNT", "Investment orders unavailable")}<div class="dialog-note">${escapeHtml(error.message)}</div></div>`);
+  }
+}
+
+function openInvestmentOrder(opportunityId, minimumInvestment, title) {
+  if (!requireLogin("Log in to submit an investment order request.")) return;
+  const minimum = Number(minimumInvestment);
+  openDialog(`<div class="dialog-shell">${dialogHeader("NON-BINDING REQUEST", "Request an investment allocation")}
+    <div class="dialog-note">Your request for <strong>${escapeHtml(title)}</strong> will reserve target capacity while pending review. Approval is not an investment commitment or allocation. No funds or payments are accepted here.</div>
+    <form class="dialog-form" id="investmentOrderForm">
+      <input type="hidden" name="opportunityId" value="${escapeHtml(opportunityId)}" />
+      <label class="form-field full"><span>Requested amount (NGN; minimum ₦${minimum.toLocaleString("en-NG")})</span><input name="amount" type="number" min="${minimum}" step="1" value="${minimum}" required /></label>
+      <label class="form-field full"><span>Message (optional)</span><textarea name="message" maxlength="1000"></textarea></label>
+      <button class="button button-dark dialog-submit" type="submit">Submit non-binding request</button>
+    </form>
+  </div>`);
+}
+
 function adminRows(tab) {
   const dashboardUsers = adminDashboard?.users || [];
   const dashboardMessages = adminDashboard?.messages || [];
   const dashboardReports = adminDashboard?.reports || [];
   const investmentOpportunities = adminDashboard?.investmentOpportunities || [];
+  const investmentOrders = adminDashboard?.investmentOrders || [];
   if (tab === "users") {
     return dashboardUsers.length ? dashboardUsers.map(user => `<div class="admin-row"><div class="admin-row-main"><strong>${escapeHtml(user.name)}</strong><small>${escapeHtml(user.email)} · ${escapeHtml(user.role)}</small></div><div class="admin-row-actions">${user.id === currentUser?.id ? "" : `<button class="mini-button" data-action="remove-user" data-id="${escapeHtml(user.id)}">Remove</button>`}</div></div>`).join("") : `<div class="admin-empty">No registered users.</div>`;
   }
@@ -365,6 +401,14 @@ function adminRows(tab) {
     const pending = investmentOpportunities.filter(opportunity => opportunity.status === "pending");
     return pending.length ? pending.map(opportunity => `<div class="admin-row"><div class="admin-row-main"><strong>${escapeHtml(opportunity.title)}</strong><small>${escapeHtml(opportunity.location)} · ${escapeHtml(opportunity.investment_type)} · Minimum ₦${Number(opportunity.minimum_investment).toLocaleString("en-NG")}${opportunity.is_external ? ` · Source: ${escapeHtml(opportunity.source_name || "not named")}` : ""}</small></div><div class="admin-row-actions"><button class="mini-button approve" data-action="approve-opportunity" data-id="${opportunity.id}">Review &amp; publish</button></div></div>`).join("") : '<div class="admin-empty">No investment opportunities are waiting for review.</div>';
   }
+  if (tab === "orders") {
+    const submitted = investmentOrders.filter(order => order.status === "submitted");
+    return submitted.length ? submitted.map(order => `<div class="admin-row">
+      <div class="admin-row-main"><strong>${escapeHtml(order.opportunityTitle)} · ₦${Number(order.amount).toLocaleString("en-NG")}</strong>
+        <small>${escapeHtml(order.userName)} · ${escapeHtml(order.userEmail)} · ${escapeHtml(new Date(order.created_at).toLocaleDateString())}${order.message ? `<br />${escapeHtml(order.message)}` : ""}</small>
+      </div><div class="admin-row-actions"><button class="mini-button approve" data-action="review-investment-order" data-status="approved" data-id="${order.id}">Approve request</button><button class="mini-button" data-action="review-investment-order" data-status="declined" data-id="${order.id}">Decline</button></div>
+    </div>`).join("") : '<div class="admin-empty">No submitted investment order requests are awaiting review.</div>';
+  }
   const review = adminDashboard?.listings || [];
   return review.length ? review.map(listing => `<div class="admin-row"><div class="admin-row-main"><strong>${escapeHtml(listing.title)}</strong><small>${escapeHtml(listing.location)} · ${escapeHtml(typeLabel(listing.type))} · ${listing.sample ? "Sample only" : listing.verified ? "Verified" : listing.status === "removed" ? "Removed" : "Awaiting review"}</small></div><div class="admin-row-actions">${listing.verified || listing.sample || listing.status === "removed" ? "" : `<button class="mini-button approve" data-action="approve" data-id="${escapeHtml(listing.id)}">Verify</button>`}${listing.status === "removed" ? "" : `<button class="mini-button" data-action="remove-listing" data-id="${escapeHtml(listing.id)}">Remove</button>`}</div></div>`).join("") : `<div class="admin-empty">No listings to review.</div>`;
 }
@@ -374,7 +418,7 @@ function renderAdminDashboard(tab) {
   const stats = adminDashboard.stats;
   openDialog(`<div class="dialog-shell">${dialogHeader("PROPINET GLOBAL · ADMIN", "Admin dashboard")}
     <div class="admin-stat-grid"><div class="admin-stat"><strong>${stats.activeListings}</strong><span>Active listings</span></div><div class="admin-stat"><strong>${stats.pendingListings}</strong><span>Awaiting review</span></div><div class="admin-stat"><strong>${stats.totalMessages}</strong><span>Enquiries</span></div></div>
-    <div class="admin-tabs" role="tablist"><button class="admin-tab ${tab === "listings" ? "active" : ""}" data-action="admin-tab" data-tab="listings" role="tab" aria-selected="${tab === "listings"}">Listings</button><button class="admin-tab ${tab === "opportunities" ? "active" : ""}" data-action="admin-tab" data-tab="opportunities" role="tab" aria-selected="${tab === "opportunities"}">Investment opportunities (${stats.pendingInvestmentOpportunities || 0})</button><button class="admin-tab ${tab === "users" ? "active" : ""}" data-action="admin-tab" data-tab="users" role="tab" aria-selected="${tab === "users"}">Users (${stats.totalUsers})</button><button class="admin-tab ${tab === "messages" ? "active" : ""}" data-action="admin-tab" data-tab="messages" role="tab" aria-selected="${tab === "messages"}">Messages (${stats.totalMessages})</button><button class="admin-tab ${tab === "reports" ? "active" : ""}" data-action="admin-tab" data-tab="reports" role="tab" aria-selected="${tab === "reports"}">Reports (${stats.totalReports})</button></div>
+    <div class="admin-tabs" role="tablist"><button class="admin-tab ${tab === "listings" ? "active" : ""}" data-action="admin-tab" data-tab="listings" role="tab" aria-selected="${tab === "listings"}">Listings</button><button class="admin-tab ${tab === "opportunities" ? "active" : ""}" data-action="admin-tab" data-tab="opportunities" role="tab" aria-selected="${tab === "opportunities"}">Investment opportunities (${stats.pendingInvestmentOpportunities || 0})</button><button class="admin-tab ${tab === "orders" ? "active" : ""}" data-action="admin-tab" data-tab="orders" role="tab" aria-selected="${tab === "orders"}">Order requests (${stats.pendingInvestmentOrders || 0})</button><button class="admin-tab ${tab === "users" ? "active" : ""}" data-action="admin-tab" data-tab="users" role="tab" aria-selected="${tab === "users"}">Users (${stats.totalUsers})</button><button class="admin-tab ${tab === "messages" ? "active" : ""}" data-action="admin-tab" data-tab="messages" role="tab" aria-selected="${tab === "messages"}">Messages (${stats.totalMessages})</button><button class="admin-tab ${tab === "reports" ? "active" : ""}" data-action="admin-tab" data-tab="reports" role="tab" aria-selected="${tab === "reports"}">Reports (${stats.totalReports})</button></div>
     <div class="admin-list">${adminRows(tab)}</div></div>`);
 }
 
@@ -389,7 +433,7 @@ function opportunityRow(opportunity) {
     <div class="card-meta"><span>Minimum: ₦${Number(opportunity.minimumInvestment).toLocaleString("en-NG")}</span>${opportunity.targetAmount ? `<span>Target: ₦${Number(opportunity.targetAmount).toLocaleString("en-NG")}</span>` : ""}${opportunity.expectedReturn ? `<span>Indicative return: ${escapeHtml(opportunity.expectedReturn)}</span>` : ""}</div>
     <p class="dialog-footnote">${escapeHtml(opportunity.riskDisclosure)}</p>
     <p class="dialog-footnote">${source}</p>
-    <button class="button button-outline" data-action="investment-interest" data-id="${escapeHtml(opportunity.id)}">Register interest (no payment)</button>
+    <div class="business-actions"><button class="button button-dark" data-action="investment-order" data-id="${escapeHtml(opportunity.id)}" data-minimum="${escapeHtml(opportunity.minimumInvestment)}" data-title="${escapeHtml(opportunity.title)}">Request allocation (no payment)</button><button class="button button-outline" data-action="investment-interest" data-id="${escapeHtml(opportunity.id)}">Register interest</button></div>
   </article>`;
 }
 
@@ -526,7 +570,7 @@ async function openGroup(groupId) {
     const proposals = result.proposals.length ? result.proposals.map(proposal => {
       const canClose = Number(currentUser?.id) === Number(proposal.author_id)
         || Number(currentUser?.id) === Number(result.group.owner_id);
-      return `<article class="opportunity-row"><h3>${escapeHtml(proposal.title)}</h3><p>${escapeHtml(proposal.description)}</p><p class="card-meta">Proposed by ${escapeHtml(proposal.author_name)} · ${proposal.amount ? `₦${Number(proposal.amount).toLocaleString("en-NG")}` : "Amount not specified"} · Support ${proposal.support_votes || 0} / Oppose ${proposal.oppose_votes || 0}</p>${proposal.status === "open" ? `<div class="admin-row-actions"><button class="mini-button ${proposal.my_vote === "support" ? "approve" : ""}" data-action="proposal-vote" data-vote="support" data-id="${proposal.id}">Support</button><button class="mini-button ${proposal.my_vote === "oppose" ? "approve" : ""}" data-action="proposal-vote" data-vote="oppose" data-id="${proposal.id}">Oppose</button>${canClose ? `<button class="mini-button" data-action="proposal-close" data-id="${proposal.id}">Close voting</button>` : ""}</div>` : `<p class="dialog-footnote">Voting closed.</p>`}</article>`;
+      return `<article class="opportunity-row"><h3>${escapeHtml(proposal.title)}</h3><p>${escapeHtml(proposal.description)}</p><p class="card-meta">Proposed by ${escapeHtml(proposal.author_name)} · ${proposal.amount ? `₦${Number(proposal.amount).toLocaleString("en-NG")}` : "Amount not specified"} · Support ${proposal.support_votes || 0} / Oppose ${proposal.oppose_votes || 0}</p>${proposal.status === "open" ? `<div class="admin-row-actions"><button class="mini-button ${proposal.my_vote === "support" ? "approve" : ""}" data-action="proposal-vote" data-vote="support" data-id="${proposal.id}">Support</button><button class="mini-button ${proposal.my_vote === "oppose" ? "approve" : ""}" data-action="proposal-vote" data-vote="oppose" data-id="${proposal.id}">Oppose</button>${canClose ? `<button class="mini-button" data-action="proposal-close" data-id="${proposal.id}">Close voting</button>` : ""}</div>` : `<p class="dialog-footnote">Vote result: ${proposal.status === "approved" ? "Approved by majority of votes cast." : "Not approved by majority of votes cast."} This records group preference only.</p>`}</article>`;
     }).join("") : '<div class="admin-empty">No proposals have been raised.</div>';
     if (!dialog.open) return;
     openDialog(`<div class="dialog-shell">${dialogHeader("INVESTOR GROUP", result.group.name)}
@@ -567,6 +611,32 @@ async function openCleaningRequests() {
   } catch (error) {
     console.error("Could not load cleaning service requests.", error);
     if (dialog.open) openDialog(`<div class="dialog-shell">${dialogHeader("CLEANING SERVICES", "Requests unavailable")}<div class="dialog-note">${escapeHtml(error.message)}</div></div>`);
+  }
+}
+
+async function openEnquiries() {
+  if (!requireLogin("Log in to view your enquiries.")) return;
+  openDialog(`<div class="dialog-shell">${dialogHeader("PROPERTY ENQUIRIES", "Loading enquiries")}<p class="search-hint" role="status">Loading your inbox and sent enquiries…</p></div>`);
+  try {
+    const result = await apiRequest("/messages");
+    const rows = result.messages.length ? result.messages.map(message => {
+      const received = message.direction === "received";
+      const contactName = received ? message.senderName : message.ownerName;
+      const contactEmail = received ? message.senderEmail : message.ownerEmail;
+      const contactLabel = received ? "From" : "To";
+      const status = message.status[0].toUpperCase() + message.status.slice(1);
+      const actions = received && message.status !== "closed"
+        ? `<div class="admin-row-actions"><a class="mini-button" href="mailto:${encodeURIComponent(contactEmail)}?subject=${encodeURIComponent(`Re: ${message.listingTitle}`)}">Email sender</a>${message.status === "new" ? `<button class="mini-button approve" data-action="message-status" data-status="responded" data-id="${message.id}">Mark responded</button>` : ""}<button class="mini-button" data-action="message-status" data-status="closed" data-id="${message.id}">Close</button></div>`
+        : "";
+      return `<article class="admin-row enquiry-row"><div class="admin-row-main"><strong>${escapeHtml(message.listingTitle)} · ${escapeHtml(status)}</strong><small>${contactLabel} ${escapeHtml(contactName)}${contactEmail ? ` · ${escapeHtml(contactEmail)}` : ""} · ${escapeHtml(new Date(message.createdAt).toLocaleString())}</small><p class="enquiry-message">${escapeHtml(message.message)}</p></div>${actions}</article>`;
+    }).join("") : '<div class="admin-empty">No enquiries yet. When someone contacts you about a listing, it will appear here.</div>';
+    if (dialog.open) openDialog(`<div class="dialog-shell">${dialogHeader("PROPERTY ENQUIRIES", "My enquiries")}
+      <div class="dialog-note">Received enquiries can be followed up by email and marked responded or closed. Status tracking does not send a reply on your behalf.</div>
+      <div class="admin-list">${rows}</div>
+    </div>`);
+  } catch (error) {
+    console.error("Could not load property enquiries.", error);
+    if (dialog.open) openDialog(`<div class="dialog-shell">${dialogHeader("PROPERTY ENQUIRIES", "Enquiries unavailable")}<div class="dialog-note">${escapeHtml(error.message)}</div></div>`);
   }
 }
 
@@ -689,6 +759,17 @@ async function handleSubmit(event) {
       });
       dialog.close();
       showToast(result.message || "Report submitted.");
+    } else if (form.id === "investmentOrderForm") {
+      if (!requireLogin("Log in to submit an investment order request.")) return;
+      const result = await apiRequest(`/investment-opportunities/${encodeURIComponent(values.opportunityId)}/orders`, {
+        method: "POST",
+        body: JSON.stringify({
+          amount: Number(values.amount),
+          message: values.message.trim()
+        })
+      });
+      dialog.close();
+      showToast(result.message);
     } else if (form.id === "investmentForm" || form.id === "externalInvestmentForm") {
       if (!requireLogin("Log in to submit an investment opportunity.")) return;
       const external = form.id === "externalInvestmentForm";
@@ -850,6 +931,33 @@ document.addEventListener("click", async event => {
       showToast(`Could not record your interest. ${error.message}`);
     }
   }
+  if (action === "investment-order") {
+    openInvestmentOrder(id, target.dataset.minimum, target.dataset.title);
+  }
+  if (action === "investment-orders") await openInvestmentOrders();
+  if (action === "cancel-investment-order") {
+    try {
+      const result = await apiRequest(`/investment-orders/${encodeURIComponent(id)}/cancel`, { method: "POST" });
+      showToast(result.message);
+      await openInvestmentOrders();
+    } catch (error) {
+      console.error("Could not cancel investment order request.", error);
+      showToast(`Could not cancel the request. ${error.message}`);
+    }
+  }
+  if (action === "review-investment-order") {
+    try {
+      const result = await apiRequest(`/admin/investment-orders/${encodeURIComponent(id)}/review`, {
+        method: "POST",
+        body: JSON.stringify({ status: target.dataset.status })
+      });
+      await refreshAdmin("orders");
+      showToast(result.message);
+    } catch (error) {
+      console.error("Could not review investment order request.", error);
+      showToast(`Could not review the request. ${error.message}`);
+    }
+  }
   if (action === "investor-alerts") await openInvestorAlerts();
   if (action === "groups") await openGroups();
   if (action === "group-create") openGroupForm();
@@ -891,6 +999,20 @@ document.addEventListener("click", async event => {
   }
   if (action === "cleaning-request") openCleaningRequest(id);
   if (action === "cleaning-requests") await openCleaningRequests();
+  if (action === "enquiries") await openEnquiries();
+  if (action === "message-status") {
+    try {
+      const result = await apiRequest(`/messages/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ status: target.dataset.status })
+      });
+      showToast(result.message);
+      await openEnquiries();
+    } catch (error) {
+      console.error("Could not update enquiry status.", error);
+      showToast(`Could not update the enquiry. ${error.message}`);
+    }
+  }
   if (action === "cleaning-request-status") {
     try {
       const result = await apiRequest(`/cleaning-requests/${encodeURIComponent(id)}`, {

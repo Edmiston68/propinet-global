@@ -61,6 +61,7 @@ db.exec(`
     sender_name TEXT NOT NULL,
     sender_email TEXT NOT NULL,
     message TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'new' CHECK (status IN ('new', 'responded', 'closed')),
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (listing_id) REFERENCES listings(id) ON DELETE CASCADE,
     FOREIGN KEY (sender_id) REFERENCES users(id) ON DELETE SET NULL
@@ -129,6 +130,27 @@ db.exec(`
     FOREIGN KEY (opportunity_id) REFERENCES investment_opportunities(id) ON DELETE CASCADE,
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
   );
+
+  CREATE TABLE IF NOT EXISTS investment_orders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    opportunity_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    amount INTEGER NOT NULL CHECK (amount > 0),
+    message TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'submitted'
+      CHECK (status IN ('submitted', 'approved', 'declined', 'cancelled')),
+    reviewed_by INTEGER,
+    reviewed_at TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (opportunity_id) REFERENCES investment_opportunities(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (reviewed_by) REFERENCES users(id) ON DELETE SET NULL
+  );
+
+  CREATE UNIQUE INDEX IF NOT EXISTS investment_orders_one_open_per_user
+    ON investment_orders (opportunity_id, user_id)
+    WHERE status IN ('submitted', 'approved');
 
   CREATE TABLE IF NOT EXISTS investor_groups (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -236,6 +258,11 @@ const messageColumns = db.pragma('table_info(messages)');
 if (!messageColumns.some((column) => column.name === 'sender_id')) {
   db.exec(`
     ALTER TABLE messages ADD COLUMN sender_id INTEGER REFERENCES users(id) ON DELETE SET NULL;
+  `);
+}
+if (!messageColumns.some((column) => column.name === 'status')) {
+  db.exec(`
+    ALTER TABLE messages ADD COLUMN status TEXT NOT NULL DEFAULT 'new';
   `);
 }
 

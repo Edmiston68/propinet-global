@@ -201,6 +201,13 @@ app.get('/api/admin/dashboard', requireAuth, requireAdmin, (req, res) => {
   const investmentOpportunities = db.prepare(`
     SELECT * FROM investment_opportunities ORDER BY created_at DESC
   `).all();
+  const investmentOrders = db.prepare(`
+    SELECT o.*, p.title AS opportunityTitle, u.name AS userName, u.email AS userEmail
+    FROM investment_orders o
+    INNER JOIN investment_opportunities p ON p.id = o.opportunity_id
+    INNER JOIN users u ON u.id = o.user_id
+    ORDER BY o.created_at DESC, o.id DESC
+  `).all();
 
   res.json({
     stats: {
@@ -210,13 +217,15 @@ app.get('/api/admin/dashboard', requireAuth, requireAdmin, (req, res) => {
       totalUsers: users.length,
       totalMessages: messages.length,
       totalReports: reports.length,
-      pendingInvestmentOpportunities: investmentOpportunities.filter((item) => item.status === 'pending').length
+      pendingInvestmentOpportunities: investmentOpportunities.filter((item) => item.status === 'pending').length,
+      pendingInvestmentOrders: investmentOrders.filter((item) => item.status === 'submitted').length
     },
     listings: listings.map(safeListing),
     users: users.map(sanitizeUser),
     messages,
     reports,
-    investmentOpportunities
+    investmentOpportunities,
+    investmentOrders
   });
 });
 
@@ -339,6 +348,69 @@ app.post('/api/messages', requireAuth, async (req, res) => {
     id: result.lastInsertRowid,
     message: notificationSummary('Enquiry saved.', notifications),
     notifications
+  });
+});
+
+app.get('/api/messages', requireAuth, (req, res) => {
+  const rows = db.prepare(`
+    SELECT m.id, m.listing_id, m.sender_id, m.sender_name, m.sender_email,
+      m.message, m.status, m.created_at,
+      l.title AS listing_title, l.owner_id,
+      owner.name AS owner_name, owner.email AS owner_email
+    FROM messages m
+    INNER JOIN listings l ON l.id = m.listing_id
+    LEFT JOIN users owner ON owner.id = l.owner_id
+    WHERE m.sender_id = ? OR l.owner_id = ?
+    ORDER BY m.created_at DESC, m.id DESC
+  `).all(req.user.sub, req.user.sub);
+  res.json({
+    messages: rows.map((row) => ({
+      id: row.id,
+      listingId: row.listing_id,
+      listingTitle: row.listing_title,
+      senderId: row.sender_id,
+      senderName: row.sender_name,
+      senderEmail: row.sender_email,
+      ownerId: row.owner_id,
+      ownerName: row.owner_name || 'Property owner',
+      ownerEmail: row.owner_email || '',
+      message: row.message,
+      status: row.status,
+      direction: Number(row.sender_id) === Number(req.user.sub) ? 'sent' : 'received',
+      createdAt: row.created_at
+    }))
+  });
+});
+
+app.patch('/api/messages/:id', requireAuth, (req, res) => {
+  const messageId = Number(req.params.id);
+  const status = req.body?.status;
+  if (!Number.isSafeInteger(messageId) || messageId < 1) {
+    return res.status(400).json({ message: 'A valid enquiry ID is required.' });
+  }
+  if (!['responded', 'closed'].includes(status)) {
+    return res.status(400).json({ message: 'Status must be responded or closed.' });
+  }
+
+  const message = db.prepare(`
+    SELECT m.id, m.status, m.sender_id, l.owner_id
+    FROM messages m
+    INNER JOIN listings l ON l.id = m.listing_id
+    WHERE m.id = ?
+  `).get(messageId);
+  if (!message || Number(message.owner_id) !== Number(req.user.sub)) {
+    return res.status(404).json({ message: 'Enquiry not found for this listing owner.' });
+  }
+  if (message.status === 'closed') {
+    return res.status(409).json({ message: 'This enquiry is already closed.' });
+  }
+
+  db.prepare('UPDATE messages SET status = ? WHERE id = ?').run(status, messageId);
+  res.json({
+    status,
+    message: status === 'responded'
+      ? 'Enquiry marked responded. Contact the sender directly to continue the conversation.'
+      : 'Enquiry closed.'
   });
 });
 

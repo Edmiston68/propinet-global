@@ -175,6 +175,125 @@ test('business API supports moderated opportunities, alerts, groups, trades, and
   assert.equal(publicOpportunities.body.opportunities.length, 2);
   assert.equal(publicOpportunities.body.opportunities.find(item => item.external).sourceVerified, true);
 
+  const belowMinimumOrder = await jsonRequest(
+    baseUrl,
+    `/investment-opportunities/${external.body.opportunity.id}/orders`,
+    {
+      method: 'POST',
+      token: investorToken,
+      body: JSON.stringify({ amount: 2999999 })
+    }
+  );
+  assert.equal(belowMinimumOrder.response.status, 400);
+  const firstOrder = await jsonRequest(
+    baseUrl,
+    `/investment-opportunities/${external.body.opportunity.id}/orders`,
+    {
+      method: 'POST',
+      token: investorToken,
+      body: JSON.stringify({ amount: 3000000, message: 'Please share the current terms.' })
+    }
+  );
+  assert.equal(firstOrder.response.status, 201);
+  assert.equal(firstOrder.body.order.status, 'submitted');
+  assert.match(firstOrder.body.message, /No payment or investment was made/);
+  assert.equal(firstOrder.body.notification.status, 'disabled');
+  const duplicateOrder = await jsonRequest(
+    baseUrl,
+    `/investment-opportunities/${external.body.opportunity.id}/orders`,
+    {
+      method: 'POST',
+      token: investorToken,
+      body: JSON.stringify({ amount: 3000000 })
+    }
+  );
+  assert.equal(duplicateOrder.response.status, 409);
+  const targetExceeded = await jsonRequest(
+    baseUrl,
+    `/investment-opportunities/${external.body.opportunity.id}/orders`,
+    {
+      method: 'POST',
+      token: secondRegistration.body.token,
+      body: JSON.stringify({ amount: 27000001 })
+    }
+  );
+  assert.equal(targetExceeded.response.status, 409);
+  const secondOrder = await jsonRequest(
+    baseUrl,
+    `/investment-opportunities/${external.body.opportunity.id}/orders`,
+    {
+      method: 'POST',
+      token: secondRegistration.body.token,
+      body: JSON.stringify({ amount: 27000000 })
+    }
+  );
+  assert.equal(secondOrder.response.status, 201);
+  const ownOrders = await jsonRequest(baseUrl, '/investment-orders', { token: investorToken });
+  assert.equal(ownOrders.body.orders.length, 1);
+  assert.equal(ownOrders.body.orders[0].opportunityTitle, 'Reviewed source opportunity');
+  const adminDashboard = await jsonRequest(baseUrl, '/admin/dashboard', { token: adminToken });
+  assert.equal(adminDashboard.body.stats.pendingInvestmentOrders, 2);
+  assert.equal(adminDashboard.body.investmentOrders.length, 2);
+  const unauthorizedReview = await jsonRequest(
+    baseUrl,
+    `/admin/investment-orders/${firstOrder.body.order.id}/review`,
+    {
+      method: 'POST',
+      token: investorToken,
+      body: JSON.stringify({ status: 'approved' })
+    }
+  );
+  assert.equal(unauthorizedReview.response.status, 403);
+  const approveOrder = await jsonRequest(
+    baseUrl,
+    `/admin/investment-orders/${firstOrder.body.order.id}/review`,
+    {
+      method: 'POST',
+      token: adminToken,
+      body: JSON.stringify({ status: 'approved' })
+    }
+  );
+  assert.equal(approveOrder.response.status, 200);
+  assert.match(approveOrder.body.message, /No payment or investment was made/);
+  const cancelApprovedOrder = await jsonRequest(
+    baseUrl,
+    `/investment-orders/${firstOrder.body.order.id}/cancel`,
+    { method: 'POST', token: investorToken }
+  );
+  assert.equal(cancelApprovedOrder.response.status, 409);
+  const declineOrder = await jsonRequest(
+    baseUrl,
+    `/admin/investment-orders/${secondOrder.body.order.id}/review`,
+    {
+      method: 'POST',
+      token: adminToken,
+      body: JSON.stringify({ status: 'declined' })
+    }
+  );
+  assert.equal(declineOrder.response.status, 200);
+  const retryOrder = await jsonRequest(
+    baseUrl,
+    `/investment-opportunities/${external.body.opportunity.id}/orders`,
+    {
+      method: 'POST',
+      token: secondRegistration.body.token,
+      body: JSON.stringify({ amount: 27000000 })
+    }
+  );
+  assert.equal(retryOrder.response.status, 201);
+  const cancelOrder = await jsonRequest(
+    baseUrl,
+    `/investment-orders/${retryOrder.body.order.id}/cancel`,
+    { method: 'POST', token: secondRegistration.body.token }
+  );
+  assert.equal(cancelOrder.response.status, 200);
+  const orderAfterCancel = await jsonRequest(
+    baseUrl,
+    '/investment-orders',
+    { token: secondRegistration.body.token }
+  );
+  assert.equal(orderAfterCancel.body.orders[0].status, 'cancelled');
+
   const externalProperty = await jsonRequest(baseUrl, '/admin/external-property-listings', {
     method: 'POST',
     token: adminToken,
@@ -272,12 +391,37 @@ test('business API supports moderated opportunities, alerts, groups, trades, and
     token: investorToken
   });
   assert.equal(closeVote.response.status, 200);
+  assert.equal(closeVote.body.status, 'rejected');
   const closedVote = await jsonRequest(baseUrl, `/investor-group-proposals/${groupProposal.body.proposal.id}/vote`, {
     method: 'POST',
     token: secondRegistration.body.token,
     body: JSON.stringify({ vote: 'support' })
   });
   assert.equal(closedVote.response.status, 409);
+  const approvedProposal = await jsonRequest(baseUrl, `/investor-groups/${groupId}/proposals`, {
+    method: 'POST',
+    token: investorToken,
+    body: JSON.stringify({
+      title: 'Approve a reviewed proposal',
+      description: 'The majority supports proceeding to independent due diligence.',
+      amount: 2000000
+    })
+  });
+  for (const token of [investorToken, secondRegistration.body.token]) {
+    const approvalVote = await jsonRequest(
+      baseUrl,
+      `/investor-group-proposals/${approvedProposal.body.proposal.id}/vote`,
+      { method: 'POST', token, body: JSON.stringify({ vote: 'support' }) }
+    );
+    assert.equal(approvalVote.response.status, 200);
+  }
+  const approvedGroupProposal = await jsonRequest(
+    baseUrl,
+    `/investor-group-proposals/${approvedProposal.body.proposal.id}/close`,
+    { method: 'POST', token: investorToken }
+  );
+  assert.equal(approvedGroupProposal.response.status, 200);
+  assert.equal(approvedGroupProposal.body.status, 'approved');
 
   const cleanerListing = await jsonRequest(baseUrl, '/listings', {
     method: 'POST',
@@ -311,6 +455,40 @@ test('business API supports moderated opportunities, alerts, groups, trades, and
   });
   assert.equal(serviceRequest.response.status, 201);
   assert.match(serviceRequest.body.message, /No booking or payment was made/);
+
+  const enquiry = await jsonRequest(baseUrl, '/messages', {
+    method: 'POST',
+    token: investorToken,
+    body: JSON.stringify({
+      listingId: Number(cleanerListing.body.listing.id),
+      message: 'Are you available for a move-in clean next week?'
+    })
+  });
+  assert.equal(enquiry.response.status, 201);
+  const sentEnquiries = await jsonRequest(baseUrl, '/messages', { token: investorToken });
+  assert.equal(sentEnquiries.body.messages.length, 1);
+  assert.equal(sentEnquiries.body.messages[0].direction, 'sent');
+  assert.equal(sentEnquiries.body.messages[0].status, 'new');
+  assert.equal(sentEnquiries.body.messages[0].senderEmail, 'investor@propinet.test');
+  const receivedEnquiries = await jsonRequest(baseUrl, '/messages', { token: secondRegistration.body.token });
+  assert.equal(receivedEnquiries.body.messages.length, 1);
+  assert.equal(receivedEnquiries.body.messages[0].direction, 'received');
+  assert.equal(receivedEnquiries.body.messages[0].message, 'Are you available for a move-in clean next week?');
+  const unauthorizedStatus = await jsonRequest(baseUrl, `/messages/${enquiry.body.id}`, {
+    method: 'PATCH',
+    token: adminToken,
+    body: JSON.stringify({ status: 'responded' })
+  });
+  assert.equal(unauthorizedStatus.response.status, 404);
+  const responded = await jsonRequest(baseUrl, `/messages/${enquiry.body.id}`, {
+    method: 'PATCH',
+    token: secondRegistration.body.token,
+    body: JSON.stringify({ status: 'responded' })
+  });
+  assert.equal(responded.response.status, 200);
+  const updatedEnquiry = await jsonRequest(baseUrl, '/messages', { token: investorToken });
+  assert.equal(updatedEnquiry.body.messages[0].status, 'responded');
+
   const myRequests = await jsonRequest(baseUrl, '/cleaning-requests', { token: investorToken });
   assert.equal(myRequests.body.requests.length, 1);
   const providerRequests = await jsonRequest(baseUrl, '/cleaning-requests', {

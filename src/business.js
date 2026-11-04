@@ -3,6 +3,7 @@ const db = require('./db');
 const { requireAuth, requireAdmin } = require('./auth');
 const {
   notificationSummary,
+  sendAdminEmailNotification,
   sendUserEmailNotification
 } = require('./notifications');
 
@@ -36,6 +37,20 @@ const safeOpportunity = (row) => ({
   sourceVerified: Boolean(row.source_verified),
   external: Boolean(row.is_external),
   status: row.status,
+  createdAt: row.created_at
+});
+
+const safeInvestmentOrder = (row) => ({
+  id: row.id,
+  opportunityId: row.opportunity_id,
+  opportunityTitle: row.opportunity_title,
+  userId: row.user_id,
+  userName: row.user_name,
+  userEmail: row.user_email,
+  amount: row.amount,
+  message: row.message,
+  status: row.status,
+  reviewedAt: row.reviewed_at,
   createdAt: row.created_at
 });
 
@@ -170,6 +185,175 @@ router.post('/investment-opportunities/:id/interest', requireAuth, (req, res) =>
   }
   res.status(201).json({
     message: 'Your interest was recorded. No funds, investment, or payment were made.'
+  });
+});
+
+router.post('/investment-opportunities/:id/orders', requireAuth, async (req, res) => {
+  const opportunityId = Number(req.params.id);
+  const amount = Number(req.body?.amount);
+  const message = cleanString(req.body?.message, 1000);
+  if (!Number.isSafeInteger(opportunityId) || opportunityId < 1) {
+    return res.status(400).json({ message: 'A valid investment opportunity is required.' });
+  }
+  if (!Number.isSafeInteger(amount) || amount < 1) {
+    return res.status(400).json({ message: 'Enter a whole-number amount greater than zero.' });
+  }
+
+  const submitOrder = db.transaction(() => {
+    const opportunity = db.prepare(`
+      SELECT id, title, minimum_investment, target_amount
+      FROM investment_opportunities
+      WHERE id = ? AND status = 'active' AND (is_external = 0 OR source_verified = 1)
+    `).get(opportunityId);
+    if (!opportunity) return { error: 'not_found' };
+    if (amount < opportunity.minimum_investment) return { error: 'below_minimum' };
+
+    if (opportunity.target_amount != null) {
+      const reserved = db.prepare(`
+        SELECT COALESCE(SUM(amount), 0) AS total
+        FROM investment_orders
+        WHERE opportunity_id = ? AND status IN ('submitted', 'approved')
+      `).get(opportunityId).total;
+      if (amount > opportunity.target_amount - reserved) return { error: 'target_reached' };
+    }
+
+    const result = db.prepare(`
+      INSERT INTO investment_orders (opportunity_id, user_id, amount, message)
+      VALUES (?, ?, ?, ?)
+    `).run(opportunityId, req.user.sub, amount, message);
+    return { orderId: result.lastInsertRowid, opportunity };
+  });
+
+  let orderResult;
+  try {
+    orderResult = submitOrder.immediate();
+  } catch (error) {
+    if (error.code === 'SQLITE_CONSTRAINT_UNIQUE') {
+      return res.status(409).json({ message: 'You already have an open order request for this opportunity.' });
+    }
+    throw error;
+  }
+  if (orderResult.error === 'not_found') {
+    return res.status(404).json({ message: 'Reviewed investment opportunity not found.' });
+  }
+  if (orderResult.error === 'below_minimum') {
+    return res.status(400).json({ message: 'The requested amount is below the opportunity minimum.' });
+  }
+  if (orderResult.error === 'target_reached') {
+    return res.status(409).json({ message: 'The remaining opportunity target is too small for this order.' });
+  }
+
+  const user = db.prepare('SELECT name, email FROM users WHERE id = ?').get(req.user.sub);
+  const notification = await sendAdminEmailNotification({
+    subject: `Investment order request: ${orderResult.opportunity.title}`,
+    text: [
+      `A non-binding investment order request was submitted for "${orderResult.opportunity.title}".`,
+      '',
+      `Requested amount: ${amount.toLocaleString('en-NG')} NGN`,
+      `Submitted by: ${user.name} <${user.email}>`,
+      message ? `Message: ${message}` : '',
+      '',
+      'No payment or investment was made. Review this request in the administrator dashboard.'
+    ].filter(Boolean).join('\n')
+  });
+  const order = db.prepare(`
+    SELECT o.*, p.title AS opportunity_title, u.name AS user_name, u.email AS user_email
+    FROM investment_orders o
+    INNER JOIN investment_opportunities p ON p.id = o.opportunity_id
+    INNER JOIN users u ON u.id = o.user_id
+    WHERE o.id = ?
+  `).get(orderResult.orderId);
+  res.status(201).json({
+    order: safeInvestmentOrder(order),
+    notification,
+    message: notificationSummary(
+      'Non-binding order request submitted for review. No payment or investment was made.',
+      [notification]
+    )
+  });
+});
+
+router.get('/investment-orders', requireAuth, (req, res) => {
+  const orders = db.prepare(`
+    SELECT o.*, p.title AS opportunity_title, u.name AS user_name, u.email AS user_email
+    FROM investment_orders o
+    INNER JOIN investment_opportunities p ON p.id = o.opportunity_id
+    INNER JOIN users u ON u.id = o.user_id
+    WHERE o.user_id = ?
+    ORDER BY o.created_at DESC, o.id DESC
+  `).all(req.user.sub);
+  res.json({ orders: orders.map(safeInvestmentOrder) });
+});
+
+router.post('/investment-orders/:id/cancel', requireAuth, (req, res) => {
+  const orderId = Number(req.params.id);
+  if (!Number.isSafeInteger(orderId) || orderId < 1) {
+    return res.status(400).json({ message: 'A valid order ID is required.' });
+  }
+  const result = db.prepare(`
+    UPDATE investment_orders
+    SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP
+    WHERE id = ? AND user_id = ? AND status = 'submitted'
+  `).run(orderId, req.user.sub);
+  if (!result.changes) {
+    const order = db.prepare('SELECT status FROM investment_orders WHERE id = ? AND user_id = ?')
+      .get(orderId, req.user.sub);
+    if (!order) return res.status(404).json({ message: 'Investment order not found.' });
+    return res.status(409).json({ message: 'Only submitted investment orders can be cancelled.' });
+  }
+  res.json({ status: 'cancelled', message: 'Order request cancelled. No payment or investment was made.' });
+});
+
+router.post('/admin/investment-orders/:id/review', requireAuth, requireAdmin, async (req, res) => {
+  const orderId = Number(req.params.id);
+  const status = req.body?.status;
+  if (!Number.isSafeInteger(orderId) || orderId < 1) {
+    return res.status(400).json({ message: 'A valid order ID is required.' });
+  }
+  if (!['approved', 'declined'].includes(status)) {
+    return res.status(400).json({ message: 'Order status must be approved or declined.' });
+  }
+
+  const reviewOrder = db.transaction(() => {
+    const order = db.prepare(`
+      SELECT o.id, o.status, o.amount, p.title, u.email, u.name
+      FROM investment_orders o
+      INNER JOIN investment_opportunities p ON p.id = o.opportunity_id
+      INNER JOIN users u ON u.id = o.user_id
+      WHERE o.id = ?
+    `).get(orderId);
+    if (!order) return { error: 'not_found' };
+    if (order.status !== 'submitted') return { error: 'already_reviewed' };
+    db.prepare(`
+      UPDATE investment_orders
+      SET status = ?, reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP,
+        updated_at = CURRENT_TIMESTAMP
+      WHERE id = ?
+    `).run(status, req.user.sub, orderId);
+    db.prepare(`
+      INSERT INTO admin_audit_log (actor_id, action, details)
+      VALUES (?, ?, ?)
+    `).run(req.user.sub, 'investment_order_reviewed', JSON.stringify({ orderId, status }));
+    return { order };
+  });
+  const result = reviewOrder.immediate();
+  if (result.error === 'not_found') return res.status(404).json({ message: 'Investment order not found.' });
+  if (result.error === 'already_reviewed') return res.status(409).json({ message: 'This investment order has already been reviewed.' });
+
+  const notification = await sendUserEmailNotification({
+    email: result.order.email,
+    subject: `Investment order request ${status}: ${result.order.title}`,
+    text: [
+      `Your non-binding order request for "${result.order.title}" has been ${status}.`,
+      `Requested amount: ${result.order.amount.toLocaleString('en-NG')} NGN`,
+      '',
+      'This review is not an investment commitment or allocation. No payment or investment was made.'
+    ].join('\n')
+  });
+  res.json({
+    status,
+    notification,
+    message: notificationSummary(`Order request ${status}. No payment or investment was made.`, [notification])
   });
 });
 
@@ -496,39 +680,67 @@ router.post('/investor-group-proposals/:id/vote', requireAuth, (req, res) => {
   const proposalId = Number(req.params.id);
   const vote = req.body?.vote;
   if (!['support', 'oppose'].includes(vote)) return res.status(400).json({ message: 'Vote must be support or oppose.' });
-  const proposal = db.prepare(`
-    SELECT p.id, p.group_id, p.status, p.closes_at FROM investor_group_proposals p
-    WHERE p.id = ?
-  `).get(proposalId);
-  if (!proposal) return res.status(404).json({ message: 'Proposal not found.' });
-  if (!isMember(proposal.group_id, req.user.sub)) return res.status(403).json({ message: 'Only group members can vote.' });
-  if (proposal.status !== 'open' || (proposal.closes_at && Date.parse(proposal.closes_at) <= Date.now())) {
-    return res.status(409).json({ message: 'Voting on this proposal is closed.' });
-  }
-  db.prepare(`
-    INSERT INTO investor_group_votes (proposal_id, user_id, vote)
-    VALUES (?, ?, ?)
-    ON CONFLICT(proposal_id, user_id) DO UPDATE SET
-      vote = excluded.vote, updated_at = CURRENT_TIMESTAMP
-  `).run(proposalId, req.user.sub, vote);
+  const recordVote = db.transaction(() => {
+    const proposal = db.prepare(`
+      SELECT id, group_id, status, closes_at FROM investor_group_proposals
+      WHERE id = ?
+    `).get(proposalId);
+    if (!proposal) return { error: 'not_found' };
+    if (!isMember(proposal.group_id, req.user.sub)) return { error: 'not_member' };
+    if (proposal.status !== 'open' || (proposal.closes_at && Date.parse(proposal.closes_at) <= Date.now())) {
+      return { error: 'closed' };
+    }
+    db.prepare(`
+      INSERT INTO investor_group_votes (proposal_id, user_id, vote)
+      VALUES (?, ?, ?)
+      ON CONFLICT(proposal_id, user_id) DO UPDATE SET
+        vote = excluded.vote, updated_at = CURRENT_TIMESTAMP
+    `).run(proposalId, req.user.sub, vote);
+    return { vote };
+  });
+  const result = recordVote.immediate();
+  if (result.error === 'not_found') return res.status(404).json({ message: 'Proposal not found.' });
+  if (result.error === 'not_member') return res.status(403).json({ message: 'Only group members can vote.' });
+  if (result.error === 'closed') return res.status(409).json({ message: 'Voting on this proposal is closed.' });
   res.json({ vote, message: 'Your vote was recorded.' });
 });
 
 router.post('/investor-group-proposals/:id/close', requireAuth, (req, res) => {
   const proposalId = Number(req.params.id);
-  const proposal = db.prepare(`
-    SELECT p.id, p.group_id, p.author_id, p.status, g.owner_id
-    FROM investor_group_proposals p
-    INNER JOIN investor_groups g ON g.id = p.group_id
-    WHERE p.id = ?
-  `).get(proposalId);
-  if (!proposal) return res.status(404).json({ message: 'Proposal not found.' });
-  if (req.user.sub !== proposal.author_id && req.user.sub !== proposal.owner_id) {
+  const closeVote = db.transaction(() => {
+    const proposal = db.prepare(`
+      SELECT p.id, p.group_id, p.author_id, p.status, g.owner_id
+      FROM investor_group_proposals p
+      INNER JOIN investor_groups g ON g.id = p.group_id
+      WHERE p.id = ?
+    `).get(proposalId);
+    if (!proposal) return { error: 'not_found' };
+    if (req.user.sub !== proposal.author_id && req.user.sub !== proposal.owner_id) {
+      return { error: 'forbidden' };
+    }
+    if (proposal.status !== 'open') return { error: 'closed' };
+    const votes = db.prepare(`
+      SELECT
+        COALESCE(SUM(CASE WHEN vote = 'support' THEN 1 ELSE 0 END), 0) AS support,
+        COALESCE(SUM(CASE WHEN vote = 'oppose' THEN 1 ELSE 0 END), 0) AS oppose
+      FROM investor_group_votes WHERE proposal_id = ?
+    `).get(proposalId);
+    const status = votes.support > votes.oppose ? 'approved' : 'rejected';
+    db.prepare('UPDATE investor_group_proposals SET status = ? WHERE id = ?').run(status, proposalId);
+    return { status, supportVotes: votes.support, opposeVotes: votes.oppose };
+  });
+  const result = closeVote.immediate();
+  if (result.error === 'not_found') return res.status(404).json({ message: 'Proposal not found.' });
+  if (result.error === 'forbidden') {
     return res.status(403).json({ message: 'Only the proposal author or group owner can close voting.' });
   }
-  if (proposal.status !== 'open') return res.status(409).json({ message: 'Voting is already closed.' });
-  db.prepare("UPDATE investor_group_proposals SET status = 'closed' WHERE id = ?").run(proposalId);
-  res.json({ message: 'Voting closed. The result is a group preference, not an investment transaction.' });
+  if (result.error === 'closed') return res.status(409).json({ message: 'Voting is already closed.' });
+  res.json({
+    status: result.status,
+    supportVotes: result.supportVotes,
+    opposeVotes: result.opposeVotes,
+    message: `Proposal ${result.status} by majority of votes cast. This records a group preference only; no investment or transaction was made.`
+  });
 });
 
 router.post('/cleaning-requests', requireAuth, (req, res) => {

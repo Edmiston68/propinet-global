@@ -238,7 +238,11 @@ h1, h2, h3, p { margin-top: 0; }
 .admin-row-main { min-width: 0; }
 .admin-row-main strong { display: block; font: 600 11px var(--display); overflow-wrap: anywhere; }
 .admin-row-main small { display: block; color: var(--muted); margin-top: 4px; font-size: 9px; }
+.enquiry-row { align-items: flex-start; }
+.enquiry-row .admin-row-main { flex: 1; }
+.enquiry-message { margin: 8px 0 0; color: #48564d; font-size: 11px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
 .admin-row-actions { display: flex; gap: 6px; flex-shrink: 0; }
+.admin-row-actions .mini-button { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; }
 .mini-button { border: 1px solid var(--line); background: white; min-height: 30px; padding: 0 9px; font-size: 9px; cursor: pointer; }
 .mini-button:hover { border-color: var(--green); color: var(--green); }
 .mini-button.approve { background: var(--green); color: white; border-color: var(--green); }
