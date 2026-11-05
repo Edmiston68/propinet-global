@@ -24,6 +24,7 @@
         <a href="#properties" data-nav="rent">Rent</a>
         <a href="#services">Develop</a>
         <a href="#services">Services</a>
+        <a href="#plans">Plans</a>
         <button class="mobile-nav-action" data-action="account">Log in / create account</button>
         <button class="mobile-nav-action" data-action="sell">List a property ↗</button>
       </nav>
@@ -123,6 +124,21 @@
           <button class="button button-outline" data-action="list-vehicle">List a vehicle or machine</button>
         </div>
         <p class="dialog-footnote">External opportunities are published only after administrator review and include source attribution. Investment products can involve loss; verify legal terms and risks independently.</p>
+      </section>
+
+      <section class="plans-section page-section" id="plans" aria-label="Free and premium account plans">
+        <div class="section-heading">
+          <div><span class="section-kicker">START FREE · GROW WHEN YOU’RE READY</span><h2>Choose the account that fits.</h2><p>Registration and a basic account are always free. Compare professional and investor plans; paid checkout is unavailable until payment and compliance setup is complete.</p></div>
+        </div>
+        <div class="plan-cycle" role="group" aria-label="Billing period">
+          <button type="button" class="plan-cycle-button active" data-action="plan-period" data-period="monthly" aria-pressed="true">Monthly</button>
+          <button type="button" class="plan-cycle-button" data-action="plan-period" data-period="annual" aria-pressed="false">Annual</button>
+        </div>
+        <div class="plan-grid" id="planGrid" aria-live="polite">
+          <article class="plan-card plan-free"><span class="section-kicker">ALWAYS FREE</span><h3>Basic account</h3><p class="plan-price">₦0 <small>forever</small></p><ul><li>Free registration and basic account</li><li>Browse and search properties and services</li><li>Submit listings, enquiries and investment interests</li></ul><button class="button button-outline" data-action="account">Create a free account</button></article>
+          <p class="plan-loading" role="status">Loading premium plans…</p>
+        </div>
+        <p class="plan-disclaimer">Featured advertisements, any transaction commissions and investment administration fees are separate, configurable charges. Each is disclosed and requires your explicit consent before checkout. No automatic subscription renewal or investment payment is taken.</p>
       </section>
 
       <section class="trust-section" id="about">

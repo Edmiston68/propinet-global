@@ -230,6 +230,84 @@ db.exec(`
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (actor_id) REFERENCES users(id) ON DELETE SET NULL
   );
+
+  CREATE TABLE IF NOT EXISTS monetization_plans (
+    plan_key TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    role TEXT NOT NULL,
+    monthly_price INTEGER NOT NULL DEFAULT 0,
+    annual_price INTEGER NOT NULL DEFAULT 0,
+    currency TEXT NOT NULL DEFAULT 'NGN',
+    benefits TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+
+  CREATE TABLE IF NOT EXISTS monetization_settings (
+    setting_key TEXT PRIMARY KEY,
+    setting_value TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+
+  CREATE TABLE IF NOT EXISTS billing_transactions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    reference TEXT NOT NULL UNIQUE,
+    user_id INTEGER NOT NULL,
+    type TEXT NOT NULL,
+    amount INTEGER NOT NULL CHECK (amount > 0),
+    currency TEXT NOT NULL DEFAULT 'NGN',
+    status TEXT NOT NULL DEFAULT 'pending',
+    provider TEXT,
+    provider_reference TEXT,
+    description TEXT NOT NULL,
+    metadata TEXT NOT NULL DEFAULT '{}',
+    receipt_number TEXT UNIQUE,
+    consent_at TEXT,
+    paid_at TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE RESTRICT
+  );
+
+  CREATE INDEX IF NOT EXISTS billing_transactions_user_created
+    ON billing_transactions (user_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS billing_transactions_status
+    ON billing_transactions (status, type);
+
+  CREATE TABLE IF NOT EXISTS subscriptions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    plan_key TEXT NOT NULL,
+    billing_period TEXT NOT NULL CHECK (billing_period IN ('monthly', 'annual')),
+    status TEXT NOT NULL DEFAULT 'active',
+    starts_at TEXT NOT NULL,
+    ends_at TEXT NOT NULL,
+    auto_renew INTEGER NOT NULL DEFAULT 0 CHECK (auto_renew = 0),
+    cancelled_at TEXT,
+    transaction_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE RESTRICT,
+    FOREIGN KEY (plan_key) REFERENCES monetization_plans(plan_key),
+    FOREIGN KEY (transaction_id) REFERENCES billing_transactions(id)
+  );
+  CREATE INDEX IF NOT EXISTS subscriptions_user_status
+    ON subscriptions (user_id, status, ends_at);
+
+  CREATE TABLE IF NOT EXISTS ad_campaigns (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    listing_id INTEGER NOT NULL,
+    advertisement_type TEXT NOT NULL CHECK (advertisement_type IN ('property', 'business', 'professional_service')),
+    status TEXT NOT NULL DEFAULT 'pending',
+    starts_at TEXT,
+    ends_at TEXT,
+    transaction_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE RESTRICT,
+    FOREIGN KEY (listing_id) REFERENCES listings(id) ON DELETE RESTRICT,
+    FOREIGN KEY (transaction_id) REFERENCES billing_transactions(id)
+  );
+  CREATE INDEX IF NOT EXISTS ad_campaigns_listing_status
+    ON ad_campaigns (listing_id, status, ends_at);
 `);
 
 const listingColumns = db.pragma('table_info(listings)');

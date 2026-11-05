@@ -66,6 +66,9 @@ let activeCategory = "buy";
 let activeAdminTab = "listings";
 let listingsLoading = true;
 let adminDashboard = null;
+let planCatalog = null;
+let billingAccount = null;
+let planPeriod = "monthly";
 let toastTimer;
 let detailRequestId = 0;
 
@@ -163,6 +166,168 @@ function setMobileMenuOpen(isOpen) {
   menuButton.setAttribute("aria-label", isOpen ? "Close menu" : "Open menu");
 }
 
+function formatCurrency(amount, currency = "NGN") {
+  try {
+    return new Intl.NumberFormat("en-NG", { style: "currency", currency, maximumFractionDigits: 0 }).format(Number(amount));
+  } catch (error) {
+    console.warn("Could not format billing currency.", error);
+    return `${currency} ${Number(amount).toLocaleString()}`;
+  }
+}
+
+function renderPlanCards() {
+  const planGrid = $("#planGrid");
+  if (!planGrid || !planCatalog) return;
+  const free = planCatalog.plans.find(plan => plan.key === "free");
+  const premiumPlans = planCatalog.plans.filter(plan => plan.key !== "free");
+  const freeBenefits = free?.benefits || planCatalog.freeAccount?.benefits || [];
+  planGrid.innerHTML = `<article class="plan-card plan-free"><span class="section-kicker">ALWAYS FREE</span><h3>Basic account</h3><p class="plan-price">${formatCurrency(0)} <small>forever</small></p><ul>${freeBenefits.map(benefit => `<li>${escapeHtml(benefit)}</li>`).join("")}</ul><button class="button button-outline" data-action="account">Create a free account</button></article>${premiumPlans.map(plan => {
+    const price = Number(planPeriod === "annual" ? plan.annualPrice : plan.monthlyPrice);
+    const configured = Number.isSafeInteger(price) && price > 0;
+    const enabled = Boolean(planCatalog.payments?.enabled && configured);
+    const periodLabel = planPeriod === "annual" ? " / year" : " / month";
+    return `<article class="plan-card"><span class="section-kicker">PREMIUM</span><h3>${escapeHtml(plan.displayName)}</h3><p class="plan-price">${configured ? `${formatCurrency(price, plan.currency)}<small>${periodLabel}</small>` : '<span class="plan-unconfigured">Pricing to be configured</span>'}</p><ul>${(plan.benefits || []).map(benefit => `<li>${escapeHtml(benefit)}</li>`).join("")}</ul><button class="button button-dark" data-action="subscribe-plan" data-plan="${escapeHtml(plan.key)}" ${enabled ? "" : "disabled"}>${enabled ? "Choose plan" : planCatalog.payments?.enabled ? "Price not configured" : "Payments not enabled"}</button></article>`;
+  }).join("")}`;
+  document.querySelectorAll(".plan-cycle-button").forEach(button => {
+    const selected = button.dataset.period === planPeriod;
+    button.classList.toggle("active", selected);
+    button.setAttribute("aria-pressed", String(selected));
+  });
+}
+
+async function loadPlanCatalog() {
+  try {
+    planCatalog = await apiRequest("/monetization/catalog");
+    renderPlanCards();
+  } catch (error) {
+    console.warn("Premium plan catalog is unavailable.", error);
+    const planGrid = $("#planGrid");
+    if (planGrid) planGrid.innerHTML = '<article class="plan-card plan-free"><span class="section-kicker">ALWAYS FREE</span><h3>Basic account</h3><p class="plan-price">₦0 <small>forever</small></p><ul><li>Free registration and basic account</li><li>Browse and search properties and services</li><li>Submit listings, enquiries and investment interests</li></ul><button class="button button-outline" data-action="account">Create a free account</button></article><p class="plan-loading">Premium pricing is available when the Propinet API is connected.</p>';
+  }
+}
+
+function openSubscribeCheckout(planKey, period = planPeriod) {
+  if (!requireLogin("Log in to review a premium subscription.")) return;
+  const plan = planCatalog?.plans.find(item => item.key === planKey);
+  if (!plan || plan.key === "free") {
+    showToast("Choose a supported premium plan.");
+    return;
+  }
+  const price = Number(period === "annual" ? plan.annualPrice : plan.monthlyPrice);
+  if (!planCatalog?.payments?.enabled) {
+    openDialog(`<div class="dialog-shell">${dialogHeader("PREMIUM SUBSCRIPTION", "Checkout not available yet")}<div class="dialog-note">${escapeHtml(planCatalog?.payments?.reason || "Payment provider and compliance configuration are required before checkout.")} Your basic account remains free.</div></div>`);
+    return;
+  }
+  if (!Number.isSafeInteger(price) || price <= 0) {
+    showToast("Premium pricing has not been configured by an administrator yet.");
+    return;
+  }
+  openDialog(`<div class="dialog-shell">${dialogHeader("PREMIUM SUBSCRIPTION", `Review ${plan.displayName}`)}
+    <div class="dialog-note">One-time checkout for ${escapeHtml(period)} access: <strong>${escapeHtml(formatCurrency(price, plan.currency))}</strong>. This is not an automatic recurring charge. You must consent to each renewal; no future payment method is stored by Propinet.</div>
+    <form class="dialog-form" id="monetizationCheckoutForm">
+      <input type="hidden" name="type" value="subscription" /><input type="hidden" name="planKey" value="${escapeHtml(plan.key)}" /><input type="hidden" name="period" value="${escapeHtml(period)}" />
+      <label class="consent-field"><input type="checkbox" name="consent" required /><span>I authorize this one-time payment of ${escapeHtml(formatCurrency(price, plan.currency))} for this subscription period.</span></label>
+      <button class="button button-dark dialog-submit" type="submit">Continue to secure checkout</button>
+    </form>
+  </div>`);
+}
+
+function openCheckoutForInvoice(transaction) {
+  if (!requireLogin("Log in to view your billing records.")) return;
+  if (!billingAccount?.payments?.enabled) {
+    showToast(billingAccount?.payments?.reason || "Payments are not enabled.");
+    return;
+  }
+  openDialog(`<div class="dialog-shell">${dialogHeader("PAYMENT CONSENT", "Review invoice")}
+    <div class="dialog-note"><strong>${escapeHtml(transaction.description)}</strong><br />Amount due: ${escapeHtml(formatCurrency(transaction.amount, transaction.currency))}. Payment is one-time and will be sent to the configured provider.</div>
+    <form class="dialog-form" id="monetizationCheckoutForm">
+      <input type="hidden" name="transactionId" value="${escapeHtml(transaction.id)}" />
+      <label class="consent-field"><input type="checkbox" name="consent" required /><span>I authorize this one-time payment of ${escapeHtml(formatCurrency(transaction.amount, transaction.currency))} for the invoice shown.</span></label>
+      <button class="button button-dark dialog-submit" type="submit">Continue to secure checkout</button>
+    </form>
+  </div>`);
+}
+
+async function openBilling() {
+  if (!requireLogin("Log in to manage subscriptions and receipts.")) return;
+  openDialog(`<div class="dialog-shell">${dialogHeader("YOUR PROPINET ACCOUNT", "Loading billing details")}<p class="search-hint" role="status">Loading subscriptions and transaction records…</p></div>`);
+  try {
+    billingAccount = await apiRequest("/monetization/account");
+    const active = billingAccount.subscriptions.find(subscription => subscription.status === "active");
+    const subscriptionRows = billingAccount.subscriptions.length ? billingAccount.subscriptions.map(subscription => `<div class="admin-row">
+      <div class="admin-row-main"><strong>${escapeHtml(subscription.planName)} · ${escapeHtml(subscription.status)}</strong><small>${escapeHtml(subscription.billingPeriod)} · Access through ${escapeHtml(new Date(subscription.endsAt).toLocaleDateString())} · Auto-renew is off</small></div>
+      ${subscription.status === "active" && !subscription.cancelledAt ? `<button class="mini-button" data-action="cancel-subscription" data-id="${subscription.id}">Confirm no renewal</button>` : ""}
+    </div>`).join("") : '<div class="admin-empty">You have a free basic account. Premium plans are optional.</div>';
+    const transactions = billingAccount.transactions.length ? billingAccount.transactions.map(transaction => `<div class="admin-row">
+      <div class="admin-row-main"><strong>${escapeHtml(transaction.description)} · ${escapeHtml(transaction.status)}</strong><small>${escapeHtml(formatCurrency(transaction.amount, transaction.currency))} · ${escapeHtml(transaction.reference)} · ${escapeHtml(new Date(transaction.createdAt).toLocaleString())}</small></div>
+      <div class="admin-row-actions">${transaction.status === "due" && billingAccount.payments.enabled ? `<button class="mini-button approve" data-action="pay-invoice" data-id="${transaction.id}">Review &amp; pay</button>` : ""}${transaction.status === "paid" ? `<button class="mini-button" data-action="receipt" data-id="${transaction.id}">Receipt</button>` : ""}</div>
+    </div>`).join("") : '<div class="admin-empty">No billing transactions yet.</div>';
+    if (dialog.open) openDialog(`<div class="dialog-shell">${dialogHeader("YOUR PROPINET ACCOUNT", "Subscriptions & receipts")}
+      <div class="dialog-note">${active ? `Premium access: <strong>${escapeHtml(active.planName)}</strong>.` : "Your basic registration is free."} ${billingAccount.payments.enabled ? "Payments are configured." : escapeHtml(billingAccount.payments.reason)} Subscription renewal always requires a new checkout and your explicit consent.</div>
+      <div class="admin-list">${subscriptionRows}</div><h3 class="billing-heading">Invoices &amp; transaction records</h3><div class="admin-list">${transactions}</div>
+      <button class="button button-outline" data-action="plans">Compare plans</button>
+    </div>`);
+  } catch (error) {
+    console.error("Could not load billing details.", error);
+    if (dialog.open) openDialog(`<div class="dialog-shell">${dialogHeader("YOUR PROPINET ACCOUNT", "Billing unavailable")}<div class="dialog-note">${escapeHtml(error.message)}</div></div>`);
+  }
+}
+
+async function openReceipt(transactionId) {
+  try {
+    const result = await apiRequest(`/monetization/transactions/${encodeURIComponent(transactionId)}/receipt`);
+    const receipt = result.receipt;
+    openDialog(`<div class="dialog-shell receipt-shell">${dialogHeader("PAYMENT RECEIPT", receipt.receiptNumber)}
+      <div class="receipt-paper"><strong>PROPINET GLOBAL</strong><p>Payment receipt</p><dl>
+        <dt>Receipt</dt><dd>${escapeHtml(receipt.receiptNumber)}</dd><dt>Reference</dt><dd>${escapeHtml(receipt.reference)}</dd>
+        <dt>Paid by</dt><dd>${escapeHtml(receipt.customerName)} · ${escapeHtml(receipt.customerEmail)}</dd>
+        <dt>Description</dt><dd>${escapeHtml(receipt.description)}</dd><dt>Amount</dt><dd>${escapeHtml(formatCurrency(receipt.amount, receipt.currency))}</dd>
+        <dt>Paid at</dt><dd>${escapeHtml(new Date(receipt.paidAt).toLocaleString())}</dd><dt>Provider</dt><dd>${escapeHtml(receipt.provider || "Payment provider")}</dd>
+      </dl><p class="dialog-footnote">This receipt confirms a recorded payment only. It is not proof of property ownership or an investment allocation.</p></div>
+      <button class="button button-outline" data-action="print-receipt">Print receipt</button>
+    </div>`);
+  } catch (error) {
+    console.error("Could not load payment receipt.", error);
+    showToast(`Could not load receipt. ${error.message}`);
+  }
+}
+
+async function openFeaturedCheckout(listingId) {
+  if (!requireLogin("Log in to promote your listing.")) return;
+  const listing = listings.find(item => String(item.id) === String(listingId));
+  if (!listing) {
+    showToast("This listing is no longer available.");
+    return;
+  }
+  if (!planCatalog) await loadPlanCatalog();
+  const isProperty = ["sale", "rent", "lease"].includes(listing.type);
+  const categories = isProperty
+    ? [["property", "Property advertisement"]]
+    : [["business", "Business advertisement"], ["professional_service", "Professional service advertisement"]];
+  const options = categories.map(([value, label]) => `<option value="${value}">${label}</option>`).join("");
+  const enabled = Boolean(planCatalog?.payments?.enabled);
+  const firstRateKey = categories[0][0] === "property"
+    ? "featured_property_monthly"
+    : categories[0][0] === "business"
+      ? "featured_business_monthly"
+      : "featured_professional_service_monthly";
+  const initialRate = Number(planCatalog?.settings?.[firstRateKey]) || 0;
+  const initialEstimate = Math.ceil(initialRate * 7 / 30);
+  openDialog(`<div class="dialog-shell">${dialogHeader("FEATURED ADVERTISEMENT", "Promote your listing")}
+    <div class="dialog-note">Paid promotion is available for active property, business and professional service listings. The exact amount is disclosed below before checkout. The listing is featured only after verified payment.</div>
+    <form class="dialog-form" id="featuredAdForm">
+      <input type="hidden" name="listingId" value="${escapeHtml(listingId)}" />
+      <label class="form-field full"><span>Listing</span><input value="${escapeHtml(listing.title)}" disabled /></label>
+      <label class="form-field"><span>Advertisement type</span><select name="advertisementType" required>${options}</select></label>
+      <label class="form-field"><span>Duration</span><select name="durationDays" required><option value="7">7 days</option><option value="30">30 days</option><option value="60">60 days</option><option value="90">90 days</option></select></label>
+      <p class="billing-estimate" id="featuredEstimate">${initialEstimate ? `One-time total: ${escapeHtml(formatCurrency(initialEstimate))}` : "Advertisement pricing has not been configured."}</p>
+      <label class="consent-field"><input type="checkbox" name="consent" required /><span>I consent to this one-time payment of <strong id="featuredConsentAmount">${initialEstimate ? escapeHtml(formatCurrency(initialEstimate)) : "the disclosed amount"}</strong>. This does not auto-renew.</span></label>
+      <button class="button button-dark dialog-submit" type="submit" ${enabled && initialEstimate > 0 ? "" : "disabled"}>${enabled ? "Continue to secure checkout" : "Payments not enabled"}</button>
+    </form>
+    ${enabled ? "" : `<p class="dialog-footnote">${escapeHtml(planCatalog?.payments?.reason || "Payment provider and compliance setup are required before paid ads can be purchased.")}</p>`}
+  </div>`);
+}
+
 function renderListings() {
   const config = categoryConfig[activeCategory];
   $("#listingHeading").textContent = config.title;
@@ -196,7 +361,7 @@ function renderListings() {
       : listing.sample ? "Sample listing" : verified ? "Verified listing" : "Under review";
     return `<article class="listing-card" data-action="detail" data-id="${escapeHtml(listing.id)}" tabindex="0" aria-label="View details for ${escapeHtml(listing.title)}">
       <div class="card-image"><img src="${escapeHtml(listing.image)}" alt="${escapeHtml(listing.title)}" loading="lazy" /><span class="card-badge ${listing.sample || (!verified && !listing.sourceVerified) ? "pending" : ""}">${escapeHtml(badge)}</span><span class="card-category">${escapeHtml(typeLabel(listing.type))}</span><button class="save-button ${savedListings.includes(listing.id) ? "saved" : ""}" data-action="save" data-id="${escapeHtml(listing.id)}" aria-label="${savedListings.includes(listing.id) ? "Remove saved listing" : "Save listing"}" aria-pressed="${savedListings.includes(listing.id)}">${savedListings.includes(listing.id) ? "♥" : "♡"}</button></div>
-      <div class="card-body"><p class="card-price">${escapeHtml(money(listing))}</p><h3 class="card-title">${escapeHtml(listing.title)}</h3><p class="card-location">${escapeHtml(listing.location)}</p><div class="card-meta">${details.length ? details.map(item => `<span>${escapeHtml(item)}</span>`).join("") : `<span>${escapeHtml(listing.size || listing.propertyType)}</span>`}</div>${whatsappUrl(listing) ? `<a class="whatsapp-link card-whatsapp" href="${escapeHtml(whatsappUrl(listing))}" target="_blank" rel="noopener noreferrer" data-action="whatsapp"><span aria-hidden="true">↗</span> Contact on WhatsApp</a>` : ""}</div>
+      <div class="card-body"><p class="card-price">${escapeHtml(money(listing))}</p><h3 class="card-title">${escapeHtml(listing.title)}</h3>${listing.premiumPlan ? `<span class="premium-plan-tag">${escapeHtml(listing.premiumPlan)} member</span>` : ""}<p class="card-location">${escapeHtml(listing.location)}</p><div class="card-meta">${details.length ? details.map(item => `<span>${escapeHtml(item)}</span>`).join("") : `<span>${escapeHtml(listing.size || listing.propertyType)}</span>`}</div>${whatsappUrl(listing) ? `<a class="whatsapp-link card-whatsapp" href="${escapeHtml(whatsappUrl(listing))}" target="_blank" rel="noopener noreferrer" data-action="whatsapp"><span aria-hidden="true">↗</span> Contact on WhatsApp</a>` : ""}</div>
     </article>`;
   }).join("");
 }
@@ -268,11 +433,11 @@ function openAccount() {
   if (currentUser) {
     openDialog(`<div class="dialog-shell">${dialogHeader("YOUR PROPINET ACCOUNT", "Your profile")}
       <div class="dialog-note">Signed in as <strong>${escapeHtml(currentUser.name)}</strong> · ${escapeHtml(currentUser.email)}</div>
-    <div class="admin-row-actions"><button class="button button-outline" data-action="saved-listings">Saved listings</button><button class="button button-outline" data-action="enquiries">My enquiries</button><button class="button button-outline" data-action="investment-orders">Investment orders</button><button class="button button-outline" data-action="cleaning-requests">Cleaning service requests</button><button class="button button-dark" data-action="logout">Log out</button></div></div>`);
+    <div class="admin-row-actions"><button class="button button-outline" data-action="billing">Subscriptions &amp; receipts</button><button class="button button-outline" data-action="saved-listings">Saved listings</button><button class="button button-outline" data-action="enquiries">My enquiries</button><button class="button button-outline" data-action="investment-orders">Investment orders</button><button class="button button-outline" data-action="cleaning-requests">Cleaning service requests</button><button class="button button-dark" data-action="logout">Log out</button></div></div>`);
     return;
   }
   openDialog(`<div class="dialog-shell">${dialogHeader("YOUR NEXT STEP STARTS HERE", "Join the network")}
-    <div class="dialog-note">Create an account to save listings, submit opportunities and contact listing owners.</div>
+    <div class="dialog-note">Basic registration is always free. Create an account to save listings, submit opportunities and contact listing owners. Premium plans are optional.</div>
     <form class="dialog-form" id="accountForm"><label class="form-field"><span>Full name</span><input name="name" autocomplete="name" placeholder="Your name" required /></label><label class="form-field"><span>Email address</span><input name="email" type="email" autocomplete="email" placeholder="you@example.com" required /></label>
     <label class="form-field"><span>I’m here as a</span><select name="role" required><option value="">Choose a role</option><option value="buyer">Buyer</option><option value="seller">Seller</option><option value="landlord">Landlord</option><option value="tenant">Tenant</option><option value="investor">Investor</option><option value="developer">Developer</option><option value="builder">Builder</option><option value="mechanic">Mechanic</option><option value="technician">Technician</option><option value="cleaner">Cleaner / cleaning business</option><option value="agent">Agent</option><option value="architect">Architect</option><option value="engineer">Engineer</option><option value="contractor">Contractor</option></select></label><label class="form-field"><span>Password</span><input name="password" type="password" autocomplete="new-password" minlength="8" placeholder="8 characters or more" required /></label>
     <button class="button button-dark dialog-submit" type="submit">Create account <span aria-hidden="true">↗</span></button></form>
@@ -304,10 +469,13 @@ function openListingForm(type = "sale") {
 
 function renderListingDetail(listing) {
   const detailItems = propertyDetails(listing);
+  const canPromote = listing.backend && currentUser && Number(currentUser.id) === Number(listing.ownerId) && !listing.sample && !listing.external;
   openDialog(`<div class="dialog-shell">${dialogHeader(typeLabel(listing.type).toUpperCase(), listing.title)}
     <img class="detail-image" src="${escapeHtml(listing.image)}" alt="${escapeHtml(listing.title)}" /><div class="detail-topline"><div><p class="detail-price">${escapeHtml(money(listing))}</p><h3 class="detail-title">${escapeHtml(listing.title)}</h3><span class="card-location">${escapeHtml(listing.location)}</span></div><span class="card-badge ${listing.sample || (!listing.verified && !listing.sourceVerified) ? "pending" : ""}">${listing.external && listing.sourceVerified ? "Source reviewed" : listing.sample ? "Sample listing" : listing.verified ? "Verified listing" : "Under review"}</span></div>
+    ${listing.premiumPlan ? `<p class="premium-plan-tag">${escapeHtml(listing.premiumPlan)} professional member</p>` : ""}
     <div class="detail-meta">${detailItems.map(item => `<span>${escapeHtml(item)}</span>`).join("")}${!detailItems.length ? `<span>${escapeHtml(listing.propertyType)}</span>` : ""}</div><p class="detail-description">${escapeHtml(listing.description)}</p>${listing.external && listing.sourceUrl ? `<p class="dialog-footnote">Source reviewed by a Propinet administrator: <a href="${escapeHtml(listing.sourceUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(listing.sourceName)} ↗</a></p>` : ""}${whatsappUrl(listing) ? `<a class="button button-dark whatsapp-button" href="${escapeHtml(whatsappUrl(listing))}" target="_blank" rel="noopener noreferrer" data-action="whatsapp"><span aria-hidden="true">↗</span> Contact on WhatsApp</a>` : ""}<div class="dialog-note">${listing.sample ? "This is an illustrative sample listing. Confirm all details, ownership and availability independently." : "Independently confirm listing details, ownership, title documents, fees and availability before making any payment or commitment."}</div>
     ${listing.type === "cleaning" && listing.backend ? `<button class="button button-outline" data-action="cleaning-request" data-id="${escapeHtml(listing.id)}">Request cleaning service</button>` : ""}
+    ${canPromote ? `<button class="button button-outline" data-action="feature-listing" data-id="${escapeHtml(listing.id)}">Promote this listing</button>` : ""}
     ${listing.external
       ? `<a class="button button-dark whatsapp-button" href="${escapeHtml(listing.sourceUrl)}" target="_blank" rel="noopener noreferrer">Visit original source listing ↗</a>`
       : `<form class="dialog-form" id="messageForm"><input type="hidden" name="listingId" value="${escapeHtml(listing.id)}" /><label class="form-field"><span>Your name</span><input name="name" required placeholder="Your name" value="${escapeHtml(currentUser?.name || "")}" /></label><label class="form-field"><span>Your email</span><input name="email" type="email" required placeholder="you@example.com" value="${escapeHtml(currentUser?.email || "")}" /></label><label class="form-field full"><span>Message to ${escapeHtml(listing.owner || "the listing contact")}</span><textarea name="message" required placeholder="I’d like to know more about this listing..."></textarea></label><button class="button button-dark dialog-submit" type="submit">Send enquiry <span aria-hidden="true">↗</span></button></form>`}
@@ -382,7 +550,58 @@ function openInvestmentOrder(opportunityId, minimumInvestment, title) {
   </div>`);
 }
 
+function billingAdminRows(tab) {
+  const monetization = adminDashboard?.monetization;
+  if (!monetization) return '<div class="admin-empty">Billing management is unavailable.</div>';
+  if (tab === "billing-config") {
+    const editablePlans = monetization.plans.filter(plan => plan.key !== "free");
+    const planInputs = editablePlans.map(plan => `<div class="billing-plan-editor">
+      <strong>${escapeHtml(plan.displayName)}</strong><small>${escapeHtml(plan.role)} · ${plan.benefits.map(escapeHtml).join(" · ")}</small>
+      <label class="form-field"><span>Monthly price</span><input name="${escapeHtml(plan.key)}.monthlyPrice" type="number" min="0" step="1" value="${escapeHtml(plan.monthlyPrice)}" required /></label>
+      <label class="form-field"><span>Annual price</span><input name="${escapeHtml(plan.key)}.annualPrice" type="number" min="0" step="1" value="${escapeHtml(plan.annualPrice)}" required /></label>
+      <label class="form-field"><span>Currency</span><select name="${escapeHtml(plan.key)}.currency">${["NGN", "USD", "GBP", "EUR"].map(currency => `<option ${plan.currency === currency ? "selected" : ""}>${currency}</option>`).join("")}</select></label>
+    </div>`).join("");
+    const feeInputs = Object.entries(monetization.settings).map(([key, value]) => `<label class="form-field"><span>${escapeHtml(key.replaceAll("_", " "))}${key.includes("percent") ? " (%)" : key.includes("monthly") ? " (NGN / 30 days)" : ""}</span><input name="setting.${escapeHtml(key)}" type="number" min="0" ${key.includes("percent") ? 'max="100" step="0.1"' : 'step="1"'} value="${escapeHtml(value)}" required /></label>`).join("");
+    return `<div class="dialog-note billing-status ${monetization.payments.enabled ? "billing-ready" : ""}"><strong>Payment status: ${monetization.payments.enabled ? "enabled" : "disabled"}</strong><br />${escapeHtml(monetization.payments.reason || "Provider credentials and compliance are configured.")} Enabling money movement requires deployment environment configuration; this dashboard cannot turn it on.</div>
+      <form class="billing-admin-form" id="monetizationConfigForm"><h3>Premium plans</h3>${planInputs}<h3>Commission, advertisement &amp; investment fee rates</h3><div class="billing-settings-grid">${feeInputs}</div><p class="dialog-footnote">All rates are NGN-based except plan prices, which support NGN, USD, GBP and EUR. Keep commission rates at 0 until customer terms are disclosed. Investment fees require separate documented compliance approval. Configuration does not activate payments.</p><button class="button button-dark" type="submit">Save billing configuration</button></form>`;
+  }
+  if (tab === "billing-subscriptions") {
+    return monetization.subscriptions.length ? monetization.subscriptions.map(subscription => `<div class="admin-row">
+      <div class="admin-row-main"><strong>${escapeHtml(subscription.user_name)} · ${escapeHtml(subscription.plan_name)} · ${escapeHtml(subscription.status)}</strong><small>${escapeHtml(subscription.user_email)} · ${escapeHtml(subscription.billing_period)} · ${escapeHtml(new Date(subscription.starts_at).toLocaleDateString())} – ${escapeHtml(new Date(subscription.ends_at).toLocaleDateString())} · Auto-renew off</small></div>
+      ${subscription.status === "active" ? `<button class="mini-button" data-action="admin-cancel-subscription" data-id="${subscription.id}">End subscription</button>` : ""}
+    </div>`).join("") : '<div class="admin-empty">No paid subscriptions yet.</div>';
+  }
+  if (tab === "billing-ads") {
+    return monetization.advertisements.length ? monetization.advertisements.map(ad => `<div class="admin-row">
+      <div class="admin-row-main"><strong>${escapeHtml(ad.listing_title)} · ${escapeHtml(ad.status)}</strong><small>${escapeHtml(ad.user_name)} (${escapeHtml(ad.user_email)}) · ${escapeHtml(ad.advertisement_type)} · ${escapeHtml(formatCurrency(ad.amount, ad.currency))} · payment ${escapeHtml(ad.payment_status)}${ad.ends_at ? ` · Ends ${escapeHtml(new Date(ad.ends_at).toLocaleDateString())}` : ""}</small></div>
+      ${["active", "pending"].includes(ad.status) ? `<button class="mini-button" data-action="cancel-ad" data-id="${ad.id}">Cancel campaign</button>` : ""}
+    </div>`).join("") : '<div class="admin-empty">No paid advertisement campaigns yet.</div>';
+  }
+  if (tab === "billing-fees") {
+    const users = (adminDashboard.users || []).filter(user => !user.isAdmin);
+    const userOptions = users.map(user => `<option value="${user.id}">${escapeHtml(user.name)} · ${escapeHtml(user.email)}</option>`).join("");
+    const opportunities = (adminDashboard.investmentOpportunities || []).filter(opportunity => opportunity.status === "active" && opportunity.owner_id);
+    const opportunityOptions = opportunities.map(opportunity => `<option value="${opportunity.id}" data-owner="${opportunity.owner_id}">${escapeHtml(opportunity.title)} · ${escapeHtml(opportunity.location)}</option>`).join("");
+    const due = monetization.transactions.filter(transaction => transaction.status === "due");
+    return `<div class="dialog-note">Create a commission invoice only after confirming a completed sale, purchase, rental or lease and disclosing the agreed rate. Investment administration invoices require legally documented approval and are separate from investment principal.</div>
+      <form class="billing-admin-form" id="monetizationChargeForm"><h3>Create an invoice</h3><div class="billing-settings-grid">
+        <label class="form-field"><span>Charge type</span><select name="type"><option value="commission">Property transaction commission</option><option value="investment_admin_fee">Investment administration fee</option></select></label>
+        <label class="form-field"><span>Account to invoice</span><select name="userId" required><option value="">Select account</option>${userOptions}</select></label>
+        <label class="form-field commission-only"><span>Transaction type</span><select name="transactionType"><option value="sale">Sale</option><option value="purchase">Purchase</option><option value="rent">Rental</option><option value="lease">Lease</option></select></label>
+        <label class="form-field investment-only" hidden><span>Approved opportunity</span><select name="opportunityId"><option value="">Select opportunity</option>${opportunityOptions}</select></label>
+        <label class="form-field"><span>Transaction / investment principal (NGN)</span><input name="principalAmount" type="number" min="1" step="1" required /></label>
+        <label class="form-field full"><span>Invoice description</span><input name="description" maxlength="240" required placeholder="e.g. Commission for completed property sale" /></label>
+      </div><button class="button button-dark" type="submit">Create invoice</button></form>
+      <h3 class="billing-heading">Unpaid invoices (${due.length})</h3>${due.length ? due.map(transaction => `<div class="admin-row"><div class="admin-row-main"><strong>${escapeHtml(transaction.userName)} · ${escapeHtml(transaction.description)}</strong><small>${escapeHtml(formatCurrency(transaction.amount, transaction.currency))} · ${escapeHtml(transaction.reference)}</small></div></div>`).join("") : '<div class="admin-empty">No invoices are due.</div>'}`;
+  }
+  const revenue = monetization.revenue.map(item => `${escapeHtml(item.currency)} ${Number(item.gross).toLocaleString()} from ${Number(item.transactions)} paid transaction(s)`).join(" · ") || "No confirmed revenue yet.";
+  return `<div class="dialog-note"><strong>Confirmed revenue:</strong> ${revenue}. Revenue includes provider-confirmed payments only.</div>${monetization.transactions.length ? monetization.transactions.map(transaction => `<div class="admin-row">
+    <div class="admin-row-main"><strong>${escapeHtml(transaction.userName)} · ${escapeHtml(transaction.description)} · ${escapeHtml(transaction.status)}</strong><small>${escapeHtml(transaction.userEmail)} · ${escapeHtml(formatCurrency(transaction.amount, transaction.currency))} · ${escapeHtml(transaction.reference)}${transaction.receiptNumber ? ` · Receipt ${escapeHtml(transaction.receiptNumber)}` : ""}</small></div>
+  </div>`).join("") : '<div class="admin-empty">No billing transactions recorded yet.</div>'}`;
+}
+
 function adminRows(tab) {
+  if (tab.startsWith("billing-")) return billingAdminRows(tab);
   const dashboardUsers = adminDashboard?.users || [];
   const dashboardMessages = adminDashboard?.messages || [];
   const dashboardReports = adminDashboard?.reports || [];
@@ -418,7 +637,19 @@ function renderAdminDashboard(tab) {
   const stats = adminDashboard.stats;
   openDialog(`<div class="dialog-shell">${dialogHeader("PROPINET GLOBAL · ADMIN", "Admin dashboard")}
     <div class="admin-stat-grid"><div class="admin-stat"><strong>${stats.activeListings}</strong><span>Active listings</span></div><div class="admin-stat"><strong>${stats.pendingListings}</strong><span>Awaiting review</span></div><div class="admin-stat"><strong>${stats.totalMessages}</strong><span>Enquiries</span></div></div>
-    <div class="admin-tabs" role="tablist"><button class="admin-tab ${tab === "listings" ? "active" : ""}" data-action="admin-tab" data-tab="listings" role="tab" aria-selected="${tab === "listings"}">Listings</button><button class="admin-tab ${tab === "opportunities" ? "active" : ""}" data-action="admin-tab" data-tab="opportunities" role="tab" aria-selected="${tab === "opportunities"}">Investment opportunities (${stats.pendingInvestmentOpportunities || 0})</button><button class="admin-tab ${tab === "orders" ? "active" : ""}" data-action="admin-tab" data-tab="orders" role="tab" aria-selected="${tab === "orders"}">Order requests (${stats.pendingInvestmentOrders || 0})</button><button class="admin-tab ${tab === "users" ? "active" : ""}" data-action="admin-tab" data-tab="users" role="tab" aria-selected="${tab === "users"}">Users (${stats.totalUsers})</button><button class="admin-tab ${tab === "messages" ? "active" : ""}" data-action="admin-tab" data-tab="messages" role="tab" aria-selected="${tab === "messages"}">Messages (${stats.totalMessages})</button><button class="admin-tab ${tab === "reports" ? "active" : ""}" data-action="admin-tab" data-tab="reports" role="tab" aria-selected="${tab === "reports"}">Reports (${stats.totalReports})</button></div>
+    <div class="admin-tabs" role="tablist">
+      <button class="admin-tab ${tab === "listings" ? "active" : ""}" data-action="admin-tab" data-tab="listings" role="tab" aria-selected="${tab === "listings"}">Listings</button>
+      <button class="admin-tab ${tab === "opportunities" ? "active" : ""}" data-action="admin-tab" data-tab="opportunities" role="tab" aria-selected="${tab === "opportunities"}">Investment opportunities (${stats.pendingInvestmentOpportunities || 0})</button>
+      <button class="admin-tab ${tab === "orders" ? "active" : ""}" data-action="admin-tab" data-tab="orders" role="tab" aria-selected="${tab === "orders"}">Order requests (${stats.pendingInvestmentOrders || 0})</button>
+      <button class="admin-tab ${tab === "users" ? "active" : ""}" data-action="admin-tab" data-tab="users" role="tab" aria-selected="${tab === "users"}">Users (${stats.totalUsers})</button>
+      <button class="admin-tab ${tab === "messages" ? "active" : ""}" data-action="admin-tab" data-tab="messages" role="tab" aria-selected="${tab === "messages"}">Messages (${stats.totalMessages})</button>
+      <button class="admin-tab ${tab === "reports" ? "active" : ""}" data-action="admin-tab" data-tab="reports" role="tab" aria-selected="${tab === "reports"}">Reports (${stats.totalReports})</button>
+      <button class="admin-tab ${tab === "billing-config" ? "active" : ""}" data-action="admin-tab" data-tab="billing-config" role="tab" aria-selected="${tab === "billing-config"}">Billing setup</button>
+      <button class="admin-tab ${tab === "billing-subscriptions" ? "active" : ""}" data-action="admin-tab" data-tab="billing-subscriptions" role="tab" aria-selected="${tab === "billing-subscriptions"}">Subscriptions</button>
+      <button class="admin-tab ${tab === "billing-ads" ? "active" : ""}" data-action="admin-tab" data-tab="billing-ads" role="tab" aria-selected="${tab === "billing-ads"}">Advertisements</button>
+      <button class="admin-tab ${tab === "billing-fees" ? "active" : ""}" data-action="admin-tab" data-tab="billing-fees" role="tab" aria-selected="${tab === "billing-fees"}">Commissions &amp; fees</button>
+      <button class="admin-tab ${tab === "billing-transactions" ? "active" : ""}" data-action="admin-tab" data-tab="billing-transactions" role="tab" aria-selected="${tab === "billing-transactions"}">Revenue records</button>
+    </div>
     <div class="admin-list">${adminRows(tab)}</div></div>`);
 }
 
@@ -647,7 +878,11 @@ async function openAdmin(tab = "listings") {
   }
   openDialog(`<div class="dialog-shell">${dialogHeader("PROPINET GLOBAL · ADMIN", "Loading dashboard")}<p class="search-hint" role="status">Loading moderation data…</p></div>`);
   try {
-    adminDashboard = await apiRequest("/admin/dashboard");
+    const [dashboard, monetization] = await Promise.all([
+      apiRequest("/admin/dashboard"),
+      apiRequest("/admin/monetization")
+    ]);
+    adminDashboard = { ...dashboard, monetization };
     renderAdminDashboard(tab);
   } catch (error) {
     console.error("Could not load the admin dashboard.", error);
@@ -658,7 +893,11 @@ async function openAdmin(tab = "listings") {
 }
 
 async function refreshAdmin(tab = activeAdminTab) {
-  adminDashboard = await apiRequest("/admin/dashboard");
+  const [dashboard, monetization] = await Promise.all([
+    apiRequest("/admin/dashboard"),
+    apiRequest("/admin/monetization")
+  ]);
+  adminDashboard = { ...dashboard, monetization };
   renderAdminDashboard(tab);
 }
 
@@ -673,7 +912,66 @@ async function handleSubmit(event) {
     submitButton.textContent = "Please wait…";
   }
   try {
-    if (form.id === "accountForm") {
+    if (form.id === "monetizationCheckoutForm") {
+      const request = { consent: form.elements.consent.checked };
+      if (values.transactionId) request.transactionId = Number(values.transactionId);
+      else {
+        request.type = values.type;
+        request.planKey = values.planKey;
+        request.period = values.period;
+      }
+      const result = await apiRequest("/monetization/checkout", {
+        method: "POST",
+        body: JSON.stringify(request)
+      });
+      showToast(result.message);
+      window.location.assign(result.checkoutUrl);
+    } else if (form.id === "featuredAdForm") {
+      const result = await apiRequest("/monetization/checkout", {
+        method: "POST",
+        body: JSON.stringify({
+          type: "featured_ad",
+          listingId: Number(values.listingId),
+          advertisementType: values.advertisementType,
+          durationDays: Number(values.durationDays),
+          consent: form.elements.consent.checked
+        })
+      });
+      window.location.assign(result.checkoutUrl);
+    } else if (form.id === "monetizationConfigForm") {
+      const planUpdates = {};
+      for (const plan of adminDashboard.monetization.plans.filter(item => item.key !== "free")) {
+        planUpdates[plan.key] = {
+          monthlyPrice: Number(values[`${plan.key}.monthlyPrice`]),
+          annualPrice: Number(values[`${plan.key}.annualPrice`]),
+          currency: values[`${plan.key}.currency`]
+        };
+      }
+      const settings = Object.fromEntries(Object.entries(values)
+        .filter(([key]) => key.startsWith("setting."))
+        .map(([key, value]) => [key.slice("setting.".length), Number(value)]));
+      const result = await apiRequest("/admin/monetization/config", {
+        method: "PUT",
+        body: JSON.stringify({ plans: planUpdates, settings })
+      });
+      showToast(result.message);
+      await refreshAdmin("billing-config");
+      await loadPlanCatalog();
+    } else if (form.id === "monetizationChargeForm") {
+      const result = await apiRequest("/admin/monetization/charges", {
+        method: "POST",
+        body: JSON.stringify({
+          type: values.type,
+          userId: Number(values.userId),
+          transactionType: values.transactionType,
+          principalAmount: Number(values.principalAmount),
+          opportunityId: values.opportunityId ? Number(values.opportunityId) : undefined,
+          description: values.description.trim()
+        })
+      });
+      showToast(result.message);
+      await refreshAdmin("billing-fees");
+    } else if (form.id === "accountForm") {
       const session = await apiRequest("/auth/register", {
         method: "POST",
         body: JSON.stringify({
@@ -889,6 +1187,30 @@ function openReport(listing = null) {
 }
 
 document.addEventListener("submit", event => { void handleSubmit(event); });
+document.addEventListener("change", event => {
+  const target = event.target;
+  if (target.closest("#monetizationChargeForm") && target.name === "type") {
+    const investment = target.value === "investment_admin_fee";
+    $("#monetizationChargeForm .commission-only").hidden = investment;
+    $("#monetizationChargeForm .investment-only").hidden = !investment;
+    return;
+  }
+  if (!target.closest("#featuredAdForm") || !["advertisementType", "durationDays"].includes(target.name)) return;
+  const form = $("#featuredAdForm");
+  const category = form.elements.advertisementType.value;
+  const days = Number(form.elements.durationDays.value);
+  const rateKey = category === "property"
+    ? "featured_property_monthly"
+    : category === "business"
+      ? "featured_business_monthly"
+      : "featured_professional_service_monthly";
+  const amount = Math.ceil((Number(planCatalog?.settings?.[rateKey]) || 0) * days / 30);
+  $("#featuredEstimate").textContent = amount
+    ? `One-time total: ${formatCurrency(amount)}`
+    : "Advertisement pricing has not been configured.";
+  $("#featuredConsentAmount").textContent = amount ? formatCurrency(amount) : "the disclosed amount";
+  form.querySelector('button[type="submit"]').disabled = !planCatalog?.payments?.enabled || amount <= 0;
+});
 document.addEventListener("click", async event => {
   const target = event.target.closest("[data-action], [data-category], [data-nav], .main-nav a");
   if (!target) return;
@@ -911,6 +1233,54 @@ document.addEventListener("click", async event => {
   }
   const { action, id } = target.dataset;
   if (action !== "menu") setMobileMenuOpen(false);
+  if (action === "plan-period") {
+    if (!["monthly", "annual"].includes(target.dataset.period)) return;
+    planPeriod = target.dataset.period;
+    renderPlanCards();
+  }
+  if (action === "subscribe-plan") openSubscribeCheckout(target.dataset.plan);
+  if (action === "billing") await openBilling();
+  if (action === "plans") {
+    dialog.close();
+    $("#plans").scrollIntoView({ behavior: "smooth" });
+  }
+  if (action === "pay-invoice") {
+    const transaction = billingAccount?.chargesDue.find(item => String(item.id) === String(id));
+    if (transaction) openCheckoutForInvoice(transaction);
+  }
+  if (action === "receipt") await openReceipt(id);
+  if (action === "print-receipt") window.print();
+  if (action === "feature-listing") await openFeaturedCheckout(id);
+  if (action === "cancel-subscription") {
+    try {
+      const result = await apiRequest(`/monetization/subscriptions/${encodeURIComponent(id)}/cancel`, { method: "POST" });
+      showToast(result.message);
+      await openBilling();
+    } catch (error) {
+      console.error("Could not stop subscription renewal.", error);
+      showToast(`Could not update subscription. ${error.message}`);
+    }
+  }
+  if (action === "admin-cancel-subscription") {
+    try {
+      const result = await apiRequest(`/admin/monetization/subscriptions/${encodeURIComponent(id)}/cancel`, { method: "POST" });
+      showToast(result.message);
+      await refreshAdmin("billing-subscriptions");
+    } catch (error) {
+      console.error("Could not end the subscription.", error);
+      showToast(`Could not update subscription. ${error.message}`);
+    }
+  }
+  if (action === "cancel-ad") {
+    try {
+      const result = await apiRequest(`/admin/monetization/advertisements/${encodeURIComponent(id)}/cancel`, { method: "POST" });
+      showToast(result.message);
+      await refreshAdmin("billing-ads");
+    } catch (error) {
+      console.error("Could not cancel advertisement campaign.", error);
+      showToast(`Could not cancel advertisement. ${error.message}`);
+    }
+  }
   if (action === "account") openAccount();
   if (action === "login") openLogin();
   if (action === "sell") openListingForm("sale");
@@ -1131,6 +1501,7 @@ document.addEventListener("keydown", event => {
 $("#year").textContent = new Date().getFullYear();
 updateAccountButton();
 renderListings();
+void loadPlanCatalog();
 void (async () => {
   if (authToken) {
     try {

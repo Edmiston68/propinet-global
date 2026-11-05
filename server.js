@@ -11,6 +11,7 @@ const {
 } = require('./src/notifications');
 const db = require('./src/db');
 const businessRouter = require('./src/business');
+const monetizationRouter = require('./src/monetization');
 const { registerUser, loginUser, requireAuth, requireAdmin, getUserById, sanitizeUser } = require('./src/auth');
 
 const app = express();
@@ -31,7 +32,12 @@ app.use(cors({
   },
   credentials: true
 }));
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({
+  limit: '2mb',
+  verify: (req, _res, buffer) => {
+    req.rawBody = Buffer.from(buffer);
+  }
+}));
 app.use(express.urlencoded({ extended: true }));
 app.use(morgan('dev'));
 
@@ -74,6 +80,7 @@ const safeListing = (listing) => ({
   status: listing.status,
   owner: listing.contact_name || 'Property owner',
   contact: listing.contact_phone || '',
+  premiumPlan: listing.premium_plan || '',
   featured: Boolean(listing.is_featured),
   createdAt: listing.created_at,
   updatedAt: listing.updated_at,
@@ -111,10 +118,28 @@ app.get('/api/auth/me', requireAuth, (req, res) => {
 });
 
 app.get('/api/listings', (req, res) => {
+  db.prepare(`
+    UPDATE ad_campaigns SET status = 'expired'
+    WHERE status = 'active' AND datetime(ends_at) <= CURRENT_TIMESTAMP
+  `).run();
+  db.prepare(`
+    UPDATE listings SET is_featured = 0, updated_at = CURRENT_TIMESTAMP
+    WHERE id IN (SELECT listing_id FROM ad_campaigns WHERE status = 'expired')
+      AND NOT EXISTS (
+        SELECT 1 FROM ad_campaigns a
+        WHERE a.listing_id = listings.id AND a.status = 'active' AND datetime(a.ends_at) > CURRENT_TIMESTAMP
+      )
+  `).run();
   const rows = db.prepare(`
-    SELECT * FROM listings
-    WHERE status = 'active'
-    ORDER BY is_featured DESC, created_at DESC
+    SELECT l.*,
+      (SELECT p.display_name FROM subscriptions s
+        JOIN monetization_plans p ON p.plan_key = s.plan_key
+        WHERE s.user_id = l.owner_id AND s.status = 'active' AND datetime(s.ends_at) > CURRENT_TIMESTAMP
+          AND s.plan_key IN ('agent', 'builder', 'engineer', 'cleaner', 'mechanic', 'technician')
+        ORDER BY datetime(s.ends_at) DESC LIMIT 1) AS premium_plan
+    FROM listings l
+    WHERE l.status = 'active'
+    ORDER BY l.is_featured DESC, l.created_at DESC
   `).all();
 
   res.json({ listings: rows.map(safeListing) });
@@ -125,7 +150,15 @@ app.get('/api/listings/:id', (req, res) => {
   if (!Number.isSafeInteger(listingId) || listingId < 1) {
     return res.status(400).json({ message: 'A valid listing ID is required.' });
   }
-  const row = db.prepare('SELECT * FROM listings WHERE id = ? AND status = ?').get(listingId, 'active');
+  const row = db.prepare(`
+    SELECT l.*,
+      (SELECT p.display_name FROM subscriptions s
+        JOIN monetization_plans p ON p.plan_key = s.plan_key
+        WHERE s.user_id = l.owner_id AND s.status = 'active' AND datetime(s.ends_at) > CURRENT_TIMESTAMP
+          AND s.plan_key IN ('agent', 'builder', 'engineer', 'cleaner', 'mechanic', 'technician')
+        ORDER BY datetime(s.ends_at) DESC LIMIT 1) AS premium_plan
+    FROM listings l WHERE l.id = ? AND l.status = ?
+  `).get(listingId, 'active');
   if (!row) {
     return res.status(404).json({ message: 'Listing not found.' });
   }
@@ -492,6 +525,7 @@ app.get('/api/saved-listings', requireAuth, (req, res) => {
   res.json({ listings: rows.map(safeListing) });
 });
 
+app.use('/api', monetizationRouter);
 app.use('/api', businessRouter);
 
 app.use('/api', (_req, res) => {
