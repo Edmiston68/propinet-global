@@ -1,7 +1,37 @@
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
 const { afterEach, test } = require('node:test');
-const notifications = require('../src/notifications');
+
+const deploymentMarkers = [
+  'NETLIFY',
+  'VERCEL',
+  'AWS_LAMBDA_FUNCTION_NAME',
+  'AWS_EXECUTION_ENV',
+  'K_SERVICE',
+  'DYNO',
+  'RENDER',
+  'FLY_APP_NAME',
+  'RAILWAY_ENVIRONMENT',
+  'WEBSITE_INSTANCE_ID',
+  'DIGITALOCEAN_APP_PLATFORM'
+];
+const previousRuntimeEnvironment = new Map(
+  ['NODE_ENV', 'PROPINET_LOCAL_DEVELOPMENT', 'HOST', ...deploymentMarkers]
+    .map(name => [name, process.env[name]])
+);
+let notifications;
+try {
+  process.env.NODE_ENV = 'development';
+  process.env.PROPINET_LOCAL_DEVELOPMENT = 'true';
+  process.env.HOST = '127.0.0.1';
+  for (const marker of deploymentMarkers) delete process.env[marker];
+  notifications = require('../src/notifications');
+} finally {
+  for (const [name, value] of previousRuntimeEnvironment) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+}
 
 const providerEnvironment = [
   'RESEND_API_KEY',
@@ -205,4 +235,23 @@ test('production requires configured notification providers and a deliverable ad
     { cwd: root, env: baseEnvironment, encoding: 'utf8' }
   );
   assert.equal(configured.status, 0, configured.stderr);
+});
+
+test('deployment markers enforce production notification requirements', () => {
+  const result = spawnSync(
+    process.execPath,
+    ['-e', "require('./src/notifications')"],
+    {
+      cwd: process.cwd(),
+      env: {
+        PATH: process.env.PATH,
+        NODE_ENV: 'development',
+        NETLIFY: 'true'
+      },
+      encoding: 'utf8'
+    }
+  );
+
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /Production requires notification configuration/);
 });

@@ -1,8 +1,10 @@
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
+const { validateJwtSecretEnvironment } = require('./runtime-environment');
 
-const JWT_SECRET = process.env.JWT_SECRET || 'dev-secret-change-me';
+const JWT_SECRET = validateJwtSecretEnvironment(process.env);
 const JWT_TTL = '7d';
+class AuthError extends Error {}
 const ALLOWED_ROLES = new Set([
   'buyer',
   'seller',
@@ -19,10 +21,6 @@ const ALLOWED_ROLES = new Set([
   'cleaner',
   'agent'
 ]);
-
-if (process.env.NODE_ENV === 'production' && (JWT_SECRET === 'dev-secret-change-me' || JWT_SECRET.length < 32)) {
-  throw new Error('Production requires a JWT_SECRET of at least 32 characters.');
-}
 
 const db = require('./db');
 
@@ -45,7 +43,8 @@ const signToken = (user) => jwt.sign(
     sub: user.id,
     email: user.email,
     role: user.role,
-    isAdmin: Boolean(user.is_admin)
+    isAdmin: Boolean(user.is_admin),
+    authTokenVersion: user.auth_token_version ?? 0
   },
   JWT_SECRET,
   { expiresIn: JWT_TTL }
@@ -57,23 +56,23 @@ const registerUser = async ({ name, email, password, role = 'buyer' }) => {
   const trimmedRole = String(role || 'buyer').trim().toLowerCase();
 
   if (!trimmedName || !trimmedEmail || !password) {
-    throw new Error('Name, email and password are required.');
+    throw new AuthError('Name, email and password are required.');
   }
 
-  if (password.length < 8) {
-    throw new Error('Password must be at least 8 characters long.');
+  if (typeof password !== 'string' || password.length < 8) {
+    throw new AuthError('Password must be at least 8 characters long.');
   }
 
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
-    throw new Error('A valid email is required.');
+    throw new AuthError('A valid email is required.');
   }
   if (!ALLOWED_ROLES.has(trimmedRole)) {
-    throw new Error('Choose a supported account role.');
+    throw new AuthError('Choose a supported account role.');
   }
 
   const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(trimmedEmail);
   if (existing) {
-    throw new Error('A user with this email already exists.');
+    throw new AuthError('A user with this email already exists.');
   }
 
   const passwordHash = await hashPassword(password);
@@ -90,18 +89,18 @@ const registerUser = async ({ name, email, password, role = 'buyer' }) => {
 const loginUser = async ({ email, password }) => {
   const trimmedEmail = String(email || '').trim().toLowerCase();
 
-  if (!trimmedEmail || !password) {
-    throw new Error('Email and password are required.');
+  if (!trimmedEmail || typeof password !== 'string' || !password) {
+    throw new AuthError('Email and password are required.');
   }
 
   const user = db.prepare('SELECT * FROM users WHERE email = ?').get(trimmedEmail);
   if (!user) {
-    throw new Error('Invalid email or password.');
+    throw new AuthError('Invalid email or password.');
   }
 
   const matches = await comparePassword(password, user.password_hash);
   if (!matches) {
-    throw new Error('Invalid email or password.');
+    throw new AuthError('Invalid email or password.');
   }
 
   return { user: sanitizeUser(user), token: signToken(user) };
@@ -132,9 +131,21 @@ const requireAuth = (req, res, next) => {
     return res.status(401).json({ message: 'Invalid or expired token.' });
   }
 
-  const user = db.prepare('SELECT id, email, role, is_admin FROM users WHERE id = ?').get(userId);
+  const user = db.prepare(`
+    SELECT id, email, role, is_admin, auth_token_version
+    FROM users WHERE id = ?
+  `).get(userId);
   if (!user) {
     return res.status(401).json({ message: 'Account no longer exists. Please log in again.' });
+  }
+
+  const tokenVersion = payload.authTokenVersion === undefined ? 0 : payload.authTokenVersion;
+  if (
+    !Number.isSafeInteger(tokenVersion)
+    || tokenVersion < 0
+    || tokenVersion !== Number(user.auth_token_version)
+  ) {
+    return res.status(401).json({ message: 'Invalid or expired token.' });
   }
 
   req.user = {
@@ -157,6 +168,7 @@ const requireAdmin = (req, res, next) => {
 module.exports = {
   registerUser,
   loginUser,
+  AuthError,
   getUserById,
   requireAuth,
   requireAdmin,

@@ -3,23 +3,26 @@ const express = require('express');
 const db = require('./db');
 const { requireAuth, requireAdmin } = require('./auth');
 const { initializeCheckout, paymentConfiguration, verifyWebhook } = require('./payments');
+const asyncHandler = require('./async-handler');
+const { addBillingPeriod } = require('./billing-period');
 
 const router = express.Router();
 const plans = [
-  ['free', 'Free', 'all', ['Free registration and basic account', 'Browse and search properties and services', 'Submit listings, enquiries and investment interests']],
-  ['agent', 'Property Agent', 'agent', ['Premium badge on professional listings', 'Manage listings, enquiries and billing in one account', 'Optional paid listing promotion']],
-  ['builder', 'Builder', 'builder', ['Premium badge on professional listings', 'Manage service listings and enquiries in one account', 'Optional paid service promotion']],
-  ['engineer', 'Engineer', 'engineer', ['Premium badge on professional listings', 'Manage service listings and enquiries in one account', 'Optional paid service promotion']],
-  ['cleaner', 'Cleaning Professional', 'cleaner', ['Premium badge on professional listings', 'Manage cleaning listings and service requests', 'Optional paid service promotion']],
-  ['mechanic', 'Mechanic / Technician', 'mechanic', ['Premium badge on professional listings', 'Manage service listings and enquiries in one account', 'Optional paid service promotion']],
-  ['technician', 'Technician', 'technician', ['Premium badge on professional listings', 'Manage service listings and enquiries in one account', 'Optional paid service promotion']],
-  ['premium_investor', 'Premium Investor', 'investor', ['Premium investor account status and billing management', 'Use existing investor alerts and group features', 'All opportunities remain subject to review and risk disclosure']]
-].map(([key, displayName, role, benefitList]) => ({
+  ['free', 'Free', 'all', 0, 0, ['Free registration and basic account', 'Browse and search properties and services', 'Submit listings, enquiries and investment interests']],
+  ['property_owner', 'Property Owner', 'property_owner', 3000, 30000, ['Enhanced visibility for active property listings', 'Premium member badge and billing records', 'Optional paid listing promotion']],
+  ['agent', 'Property Agent', 'agent', 5000, 50000, ['Enhanced visibility for active listings', 'Premium badge and listing management tools', 'Optional paid listing promotion']],
+  ['builder', 'Builder', 'builder', 4000, 40000, ['Premium badge on professional listings', 'Manage service listings and enquiries in one account', 'Optional paid service promotion']],
+  ['engineer', 'Engineer', 'engineer', 4000, 40000, ['Premium badge on professional listings', 'Manage service listings and enquiries in one account', 'Optional paid service promotion']],
+  ['cleaner', 'Cleaning Professional', 'cleaner', 1500, 15000, ['Premium badge on professional listings', 'Manage cleaning listings and service requests', 'Optional paid service promotion']],
+  ['mechanic', 'Mechanic / Technician', 'mechanic', 2500, 25000, ['Premium badge on professional listings', 'Manage service listings and enquiries in one account', 'Optional paid service promotion']],
+  ['technician', 'Technician', 'technician', 2000, 20000, ['Premium badge on professional listings', 'Manage service listings and enquiries in one account', 'Optional paid service promotion']],
+  ['premium_investor', 'Premium Investor', 'investor', 2500, 25000, ['Premium investor account status and billing management', 'Use existing investor alerts and group features', 'All opportunities remain subject to review and risk disclosure']]
+].map(([key, displayName, role, monthlyPrice, annualPrice, benefitList]) => ({
   key,
   displayName,
   role,
-  monthlyPrice: 0,
-  annualPrice: 0,
+  monthlyPrice,
+  annualPrice,
   currency: 'NGN',
   benefits: benefitList
 }));
@@ -32,6 +35,8 @@ const defaultSettings = {
   featured_property_monthly: '0',
   featured_business_monthly: '0',
   featured_professional_service_monthly: '0',
+  promotional_campaign_monthly: '0',
+  service_booking_percent: '0',
   investment_admin_percent: '0'
 };
 
@@ -43,17 +48,30 @@ const settingLabels = {
   featured_property_monthly: 'Featured property advertisement (NGN / 30 days)',
   featured_business_monthly: 'Featured business advertisement (NGN / 30 days)',
   featured_professional_service_monthly: 'Featured professional service advertisement (NGN / 30 days)',
+  promotional_campaign_monthly: 'Promotional campaign (NGN / 30 days)',
+  service_booking_percent: 'Completed service booking commission (%)',
   investment_admin_percent: 'Investment administration fee (%)'
 };
 
 const insertPlan = db.prepare(`
-  INSERT OR IGNORE INTO monetization_plans
+  INSERT INTO monetization_plans
     (plan_key, display_name, role, monthly_price, annual_price, currency, benefits)
-  VALUES (?, ?, ?, 0, 0, 'NGN', ?)
+  VALUES (?, ?, ?, ?, ?, 'NGN', ?)
+  ON CONFLICT DO NOTHING
 `);
-for (const plan of plans) insertPlan.run(plan.key, plan.displayName, plan.role, JSON.stringify(plan.benefits));
+for (const plan of plans) {
+  insertPlan.run(
+    plan.key,
+    plan.displayName,
+    plan.role,
+    plan.monthlyPrice,
+    plan.annualPrice,
+    JSON.stringify(plan.benefits)
+  );
+}
 const insertSetting = db.prepare(`
-  INSERT OR IGNORE INTO monetization_settings (setting_key, setting_value) VALUES (?, ?)
+  INSERT INTO monetization_settings (setting_key, setting_value) VALUES (?, ?)
+  ON CONFLICT DO NOTHING
 `);
 for (const [key, value] of Object.entries(defaultSettings)) insertSetting.run(key, value);
 
@@ -109,22 +127,21 @@ const makeTransaction = ({ userId, type, amount, currency = 'NGN', description, 
 };
 
 const paymentDate = () => new Date().toISOString();
-const addPeriod = (date, period) => {
-  const result = new Date(date);
-  if (period === 'annual') result.setUTCFullYear(result.getUTCFullYear() + 1);
-  else result.setUTCMonth(result.getUTCMonth() + 1);
-  return result.toISOString();
-};
 
 const applySuccessfulPayment = db.transaction((transaction, providerReference) => {
   if (transaction.status === 'paid') return false;
+  if (!['pending', 'due'].includes(transaction.status)) {
+    throw new Error('The billing transaction is not awaiting payment.');
+  }
   const paidAt = paymentDate();
   const receiptNumber = `PG-R-${new Date().toISOString().slice(0, 10).replaceAll('-', '')}-${transaction.id}`;
-  db.prepare(`
+  if (db.prepare(`
     UPDATE billing_transactions
     SET status = 'paid', provider_reference = ?, receipt_number = ?, paid_at = ?, updated_at = CURRENT_TIMESTAMP
     WHERE id = ? AND status IN ('pending', 'due')
-  `).run(providerReference, receiptNumber, paidAt, transaction.id);
+  `).run(providerReference, receiptNumber, paidAt, transaction.id).changes !== 1) {
+    throw new Error('The billing transaction changed before payment could be recorded.');
+  }
   const metadata = parseMetadata(transaction);
 
   if (transaction.type === 'subscription') {
@@ -142,7 +159,7 @@ const applySuccessfulPayment = db.transaction((transaction, providerReference) =
       metadata.planKey,
       metadata.period,
       startsAt,
-      addPeriod(startsAt, metadata.period),
+      addBillingPeriod(startsAt, metadata.period),
       transaction.id
     );
   } else if (transaction.type === 'featured_ad') {
@@ -155,6 +172,18 @@ const applySuccessfulPayment = db.transaction((transaction, providerReference) =
     `).run(startsAt, endsAt, campaign.id);
     db.prepare('UPDATE listings SET is_featured = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
       .run(campaign.listing_id);
+  } else if (transaction.type === 'promotional_campaign') {
+    const campaign = db.prepare('SELECT * FROM promotional_campaigns WHERE transaction_id = ?').get(transaction.id);
+    if (!campaign || campaign.status !== 'awaiting_payment') {
+      throw new Error('An approved promotional campaign was not found for this payment.');
+    }
+    const startsAt = paidAt;
+    const endsAt = new Date(Date.parse(startsAt) + metadata.durationDays * 86400000).toISOString();
+    db.prepare(`
+      UPDATE promotional_campaigns
+      SET status = 'active', starts_at = ?, ends_at = ?, updated_at = CURRENT_TIMESTAMP
+      WHERE id = ?
+    `).run(startsAt, endsAt, campaign.id);
   }
   db.prepare(`
     INSERT INTO admin_audit_log (actor_id, action, details) VALUES (?, ?, ?)
@@ -180,6 +209,49 @@ router.get('/monetization/catalog', (_req, res) => {
   });
 });
 
+router.get('/monetization/advertisements', (_req, res) => {
+  const campaigns = db.prepare(`
+    SELECT id, title, description, image_url AS imageUrl, destination_url AS destinationUrl, placement
+    FROM promotional_campaigns
+    WHERE status = 'active' AND datetime(starts_at) <= CURRENT_TIMESTAMP AND datetime(ends_at) > CURRENT_TIMESTAMP
+    ORDER BY created_at DESC LIMIT 20
+  `).all();
+  res.json({ campaigns });
+});
+
+router.post('/monetization/campaigns', requireAuth, (req, res) => {
+  const { title, description, imageUrl, destinationUrl, placement } = req.body || {};
+  const cleanTitle = typeof title === 'string' ? title.trim() : '';
+  const cleanDescription = typeof description === 'string' ? description.trim() : '';
+  const normalizeHttpsUrl = value => {
+    if (typeof value !== 'string' || value.length > 2048) return null;
+    try {
+      const url = new URL(value);
+      return url.protocol === 'https:' && !url.username && !url.password ? url.toString() : null;
+    } catch {
+      return null;
+    }
+  };
+  const safeImageUrl = normalizeHttpsUrl(imageUrl);
+  const safeDestinationUrl = normalizeHttpsUrl(destinationUrl);
+  if (!cleanTitle || cleanTitle.length > 100 || !cleanDescription || cleanDescription.length > 500
+    || !safeImageUrl || !safeDestinationUrl || !['home', 'properties'].includes(placement)) {
+    return res.status(400).json({
+      message: 'Provide a campaign title, description, HTTPS image and destination URLs, and a supported placement.'
+    });
+  }
+  const result = db.prepare(`
+    INSERT INTO promotional_campaigns (user_id, title, description, image_url, destination_url, placement)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `).run(req.user.sub, cleanTitle, cleanDescription, safeImageUrl, safeDestinationUrl, placement);
+  db.prepare('INSERT INTO admin_audit_log (actor_id, action, details) VALUES (?, ?, ?)')
+    .run(req.user.sub, 'promotional_campaign_submitted', JSON.stringify({ campaignId: result.lastInsertRowid }));
+  res.status(201).json({
+    campaign: { id: result.lastInsertRowid, status: 'review' },
+    message: 'Campaign submitted for review. Payment is requested only after administrator approval.'
+  });
+});
+
 router.get('/monetization/account', requireAuth, (req, res) => {
   db.prepare(`
     UPDATE subscriptions SET status = 'expired'
@@ -199,6 +271,11 @@ router.get('/monetization/account', requireAuth, (req, res) => {
     SELECT * FROM billing_transactions
     WHERE user_id = ? AND status = 'due' ORDER BY created_at DESC
   `).all(req.user.sub).map(publicTransaction);
+  const campaigns = db.prepare(`
+    SELECT id, title, placement, status, starts_at AS startsAt, ends_at AS endsAt,
+      transaction_id AS transactionId, created_at AS createdAt
+    FROM promotional_campaigns WHERE user_id = ? ORDER BY created_at DESC
+  `).all(req.user.sub);
   res.json({
     freeAccount: true,
     subscriptions: subscriptions.map(subscription => ({
@@ -215,11 +292,12 @@ router.get('/monetization/account', requireAuth, (req, res) => {
     })),
     transactions,
     chargesDue,
+    campaigns,
     payments: paymentStatus()
   });
 });
 
-router.post('/monetization/checkout', requireAuth, async (req, res) => {
+router.post('/monetization/checkout', requireAuth, asyncHandler(async (req, res) => {
   const { consent, transactionId } = req.body || {};
   if (consent !== true) return res.status(400).json({ message: 'Explicit payment consent is required before checkout.' });
   const configuration = paymentStatus();
@@ -314,7 +392,7 @@ router.post('/monetization/checkout', requireAuth, async (req, res) => {
     console.error('Payment checkout initialization failed.', error);
     res.status(502).json({ message: error.message || 'The payment provider could not start checkout.' });
   }
-});
+}));
 
 router.post('/monetization/subscriptions/:id/cancel', requireAuth, (req, res) => {
   const subscriptionId = Number(req.params.id);
@@ -415,6 +493,25 @@ router.get('/admin/monetization', requireAuth, requireAdmin, (_req, res) => {
     JOIN billing_transactions t ON t.id = a.transaction_id
     ORDER BY a.created_at DESC LIMIT 500
   `).all();
+  const promotionalCampaigns = db.prepare(`
+    SELECT c.*, u.name AS user_name, u.email AS user_email,
+      t.amount, t.currency, t.status AS payment_status, t.reference
+    FROM promotional_campaigns c
+    JOIN users u ON u.id = c.user_id
+    LEFT JOIN billing_transactions t ON t.id = c.transaction_id
+    ORDER BY c.created_at DESC LIMIT 500
+  `).all();
+  const serviceBookings = db.prepare(`
+    SELECT r.id, r.completed_at, r.requester_id, l.title AS service_title,
+      l.owner_id AS provider_id, provider.name AS provider_name, provider.email AS provider_email,
+      requester.name AS requester_name
+    FROM cleaning_service_requests r
+    JOIN listings l ON l.id = r.listing_id
+    JOIN users provider ON provider.id = l.owner_id
+    JOIN users requester ON requester.id = r.requester_id
+    WHERE r.status = 'completed' AND r.completed_at IS NOT NULL
+    ORDER BY r.completed_at DESC LIMIT 500
+  `).all();
   const transactions = db.prepare(`
     SELECT t.*, u.name AS user_name, u.email AS user_email
     FROM billing_transactions t JOIN users u ON u.id = t.user_id
@@ -426,6 +523,8 @@ router.get('/admin/monetization', requireAuth, requireAdmin, (_req, res) => {
     payments: paymentStatus(),
     subscriptions,
     advertisements,
+    promotionalCampaigns,
+    serviceBookings,
     transactions: transactions.map(publicTransaction).map((transaction, index) => ({
       ...transaction,
       userName: transactions[index].user_name,
@@ -434,6 +533,11 @@ router.get('/admin/monetization', requireAuth, requireAdmin, (_req, res) => {
     revenue: db.prepare(`
       SELECT currency, SUM(amount) AS gross, COUNT(*) AS transactions
       FROM billing_transactions WHERE status = 'paid' GROUP BY currency
+    `).all(),
+    revenueByType: db.prepare(`
+      SELECT type, currency, SUM(amount) AS gross, COUNT(*) AS transactions
+      FROM billing_transactions WHERE status = 'paid'
+      GROUP BY type, currency ORDER BY currency, type
     `).all()
   });
 });
@@ -481,8 +585,8 @@ router.put('/admin/monetization/config', requireAuth, requireAdmin, (req, res) =
 });
 
 router.post('/admin/monetization/charges', requireAuth, requireAdmin, (req, res) => {
-  const { type, userId, transactionType, principalAmount, opportunityId, description } = req.body || {};
-  if (!['commission', 'investment_admin_fee'].includes(type) || !validId(userId)
+  const { type, userId, transactionType, principalAmount, opportunityId, serviceRequestId, description } = req.body || {};
+  if (!['commission', 'service_booking_commission', 'investment_admin_fee'].includes(type) || !validId(userId)
     || !amountValue(principalAmount) || typeof description !== 'string' || description.trim().length < 4
     || description.trim().length > 240) {
     return res.status(400).json({ message: 'Choose a valid charge type, account, amount, and description.' });
@@ -500,6 +604,22 @@ router.post('/admin/monetization/charges', requireAuth, requireAdmin, (req, res)
     rate = currentSettings[`commission_${transactionType}_percent`];
     if (!rate) return res.status(400).json({ message: 'The commission rate must be configured before creating an invoice.' });
     metadata = { transactionType, principalAmount: Number(principalAmount), rate };
+  } else if (type === 'service_booking_commission') {
+    if (!validId(serviceRequestId)) {
+      return res.status(400).json({ message: 'A completed service booking is required.' });
+    }
+    const request = db.prepare(`
+      SELECT r.id, r.status, r.completed_at, l.owner_id
+      FROM cleaning_service_requests r JOIN listings l ON l.id = r.listing_id
+      WHERE r.id = ?
+    `).get(Number(serviceRequestId));
+    if (!request || request.status !== 'completed' || !request.completed_at
+      || Number(request.owner_id) !== Number(userId)) {
+      return res.status(400).json({ message: 'Only a completed service booking for the invoiced provider can be charged.' });
+    }
+    rate = currentSettings.service_booking_percent;
+    if (!rate) return res.status(400).json({ message: 'The service booking commission rate must be configured before creating an invoice.' });
+    metadata = { serviceRequestId: Number(serviceRequestId), principalAmount: Number(principalAmount), rate };
   } else {
     if (process.env.INVESTMENT_FEES_COMPLIANCE_APPROVED !== 'true') {
       return res.status(403).json({ message: 'Investment administration charges require documented legal/compliance approval and INVESTMENT_FEES_COMPLIANCE_APPROVED=true.' });
@@ -541,6 +661,73 @@ router.post('/admin/monetization/charges', requireAuth, requireAdmin, (req, res)
       currency: 'NGN'
     }));
   res.status(201).json({ transaction: publicTransaction(transaction), message: 'Invoice created. The account holder must explicitly consent before checkout.' });
+});
+
+router.post('/admin/monetization/campaigns/:id/review', requireAuth, requireAdmin, (req, res) => {
+  const campaignId = Number(req.params.id);
+  const { decision } = req.body || {};
+  if (!validId(campaignId) || !['approved', 'rejected'].includes(decision)) {
+    return res.status(400).json({ message: 'Choose a valid campaign and review decision.' });
+  }
+  const campaign = db.prepare('SELECT * FROM promotional_campaigns WHERE id = ?').get(campaignId);
+  if (!campaign) return res.status(404).json({ message: 'Promotional campaign not found.' });
+  if (campaign.status !== 'review') return res.status(409).json({ message: 'This campaign has already been reviewed.' });
+
+  if (decision === 'rejected') {
+    db.prepare(`
+      UPDATE promotional_campaigns SET status = 'rejected', updated_at = CURRENT_TIMESTAMP WHERE id = ?
+    `).run(campaignId);
+  } else {
+    const amount = allSettings().promotional_campaign_monthly;
+    if (!amountValue(amount)) {
+      return res.status(400).json({ message: 'Configure a promotional campaign price before approving campaigns.' });
+    }
+    const transaction = makeTransaction({
+      userId: campaign.user_id,
+      type: 'promotional_campaign',
+      amount,
+      currency: 'NGN',
+      description: `Promotional campaign · ${campaign.title} · 30 days`,
+      metadata: { campaignId, durationDays: 30 },
+      status: 'due'
+    });
+    db.prepare(`
+      UPDATE promotional_campaigns
+      SET status = 'awaiting_payment', transaction_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?
+    `).run(transaction.id, campaignId);
+  }
+  db.prepare('INSERT INTO admin_audit_log (actor_id, action, details) VALUES (?, ?, ?)')
+    .run(req.user.sub, 'promotional_campaign_reviewed', JSON.stringify({ campaignId, decision }));
+  res.json({
+    message: decision === 'approved'
+      ? 'Campaign approved. The advertiser can review and pay the 30-day invoice from their account.'
+      : 'Campaign rejected. No payment was requested.'
+  });
+});
+
+router.post('/admin/monetization/campaigns/:id/cancel', requireAuth, requireAdmin, (req, res) => {
+  const campaignId = Number(req.params.id);
+  if (!validId(campaignId)) return res.status(400).json({ message: 'A valid campaign is required.' });
+  const campaign = db.prepare('SELECT * FROM promotional_campaigns WHERE id = ?').get(campaignId);
+  if (!campaign) return res.status(404).json({ message: 'Promotional campaign not found.' });
+  if (!['awaiting_payment', 'active'].includes(campaign.status)) {
+    return res.status(409).json({ message: 'Only unpaid or active campaigns can be cancelled.' });
+  }
+  const cancelCampaign = db.transaction(() => {
+    db.prepare(`
+      UPDATE promotional_campaigns SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP WHERE id = ?
+    `).run(campaignId);
+    if (campaign.transaction_id) {
+      db.prepare(`
+        UPDATE billing_transactions SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP
+        WHERE id = ? AND status = 'due'
+      `).run(campaign.transaction_id);
+    }
+    db.prepare('INSERT INTO admin_audit_log (actor_id, action, details) VALUES (?, ?, ?)')
+      .run(req.user.sub, 'promotional_campaign_cancelled', JSON.stringify({ campaignId }));
+  });
+  cancelCampaign();
+  res.json({ message: 'Campaign cancelled. This does not automatically refund a provider payment.' });
 });
 
 router.post('/admin/monetization/advertisements/:id/cancel', requireAuth, requireAdmin, (req, res) => {

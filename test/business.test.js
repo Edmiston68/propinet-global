@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const { randomBytes } = require('node:crypto');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const net = require('node:net');
@@ -34,8 +35,12 @@ test('business API supports moderated opportunities, alerts, groups, trades, and
     env: {
       ...process.env,
       NODE_ENV: 'development',
+      PROPINET_LOCAL_DEVELOPMENT: 'true',
+      HOST: '127.0.0.1',
+      JWT_SECRET: randomBytes(32).toString('hex'),
       PORT: String(port),
       DATABASE_PATH: path.join(directory, 'nested', 'data', 'test.sqlite'),
+      CORS_ORIGIN: 'https://propinet.test',
       RESEND_API_KEY: '',
       EMAIL_FROM: '',
       TWILIO_ACCOUNT_SID: '',
@@ -49,14 +54,15 @@ test('business API supports moderated opportunities, alerts, groups, trades, and
   serverProcess.stderr.on('data', chunk => { serverErrors += chunk; });
   t.after(async () => {
     if (serverProcess.exitCode === null) {
+      const exited = once(serverProcess, 'exit');
       serverProcess.kill('SIGTERM');
-      await Promise.race([once(serverProcess, 'exit'), new Promise(resolve => setTimeout(resolve, 3000))]);
+      await Promise.race([exited, new Promise(resolve => setTimeout(resolve, 3000))]);
     }
     fs.rmSync(directory, { recursive: true, force: true });
   });
 
   let ready = false;
-  for (let attempt = 0; attempt < 40; attempt += 1) {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
     if (serverProcess.exitCode !== null) break;
     try {
       const response = await fetch(`${baseUrl}/api/health`);
@@ -66,6 +72,55 @@ test('business API supports moderated opportunities, alerts, groups, trades, and
     await new Promise(resolve => setTimeout(resolve, 150));
   }
   assert.equal(ready, true, `API server did not start: ${serverErrors}`);
+
+  const phoneData = await fetch(`${baseUrl}/phone-data.js`);
+  assert.equal(phoneData.status, 200);
+  assert.match(await phoneData.text(), /normalizeWhatsAppNumber/);
+
+  const allowedPreflight = await fetch(`${baseUrl}/api/health`, {
+    method: 'OPTIONS',
+    headers: {
+      Origin: 'https://propinet.test',
+      'Access-Control-Request-Method': 'POST',
+      'Access-Control-Request-Headers': 'authorization,content-type'
+    }
+  });
+  assert.equal(allowedPreflight.status, 204);
+  assert.equal(allowedPreflight.headers.get('access-control-allow-origin'), 'https://propinet.test');
+  const deniedOrigin = await fetch(`${baseUrl}/api/health`, {
+    headers: { Origin: 'https://untrusted.test' }
+  });
+  assert.equal(deniedOrigin.status, 403);
+
+  const invalidJson = await fetch(`${baseUrl}/api/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{'
+  });
+  assert.equal(invalidJson.status, 400);
+  assert.equal((await invalidJson.json()).message, 'Invalid request body.');
+
+  const oversizedJson = await fetch(`${baseUrl}/api/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'x'.repeat(2 * 1024 * 1024 + 1) })
+  });
+  assert.equal(oversizedJson.status, 413);
+  assert.equal((await oversizedJson.json()).message, 'Request body is too large.');
+
+  const malformedPassword = await jsonRequest(baseUrl, '/auth/register', {
+    method: 'POST',
+    body: JSON.stringify({
+      name: 'Malformed Password',
+      email: 'malformed@propinet.test',
+      password: { value: 'not-a-string' },
+      role: 'buyer'
+    })
+  });
+  assert.equal(malformedPassword.response.status, 400);
+
+  const sampleListings = await jsonRequest(baseUrl, '/listings');
+  assert.ok(sampleListings.body.listings.some(listing => listing.sample && !listing.verified));
 
   const registration = await jsonRequest(baseUrl, '/auth/register', {
     method: 'POST',
@@ -78,6 +133,23 @@ test('business API supports moderated opportunities, alerts, groups, trades, and
   });
   assert.equal(registration.response.status, 201);
   const investorToken = registration.body.token;
+  const internationalListing = await jsonRequest(baseUrl, '/listings', {
+    method: 'POST',
+    token: investorToken,
+    body: JSON.stringify({
+      title: 'Country-priced listing',
+      type: 'sale',
+      propertyType: 'Apartment',
+      location: 'London',
+      countryCode: 'GB',
+      price: 250000,
+      description: 'Country determines the listing currency.',
+      contact: '+442079460000'
+    })
+  });
+  assert.equal(internationalListing.response.status, 201);
+  assert.equal(internationalListing.body.listing.countryCode, 'GB');
+  assert.equal(internationalListing.body.listing.currency, 'GBP');
   const secondRegistration = await jsonRequest(baseUrl, '/auth/register', {
     method: 'POST',
     body: JSON.stringify({
@@ -151,6 +223,11 @@ test('business API supports moderated opportunities, alerts, groups, trades, and
   assert.equal(verify.response.status, 200);
   assert.equal(verify.body.matchedInvestors, 1);
   assert.equal(verify.body.notifications[0].status, 'disabled');
+  const duplicateVerify = await jsonRequest(baseUrl, `/admin/investment-opportunities/${proposal.body.opportunity.id}/verify`, {
+    method: 'POST',
+    token: adminToken
+  });
+  assert.equal(duplicateVerify.response.status, 409);
 
   const external = await jsonRequest(baseUrl, '/admin/external-investment-opportunities', {
     method: 'POST',
@@ -302,8 +379,9 @@ test('business API supports moderated opportunities, alerts, groups, trades, and
       type: 'sale',
       propertyType: 'Apartment',
       location: 'Lagos Mainland',
+      countryCode: 'NG',
       price: 5000000,
-      currency: 'NGN',
+      currency: 'USD',
       size: 'Two bedroom',
       description: 'External listing reviewed by the administrator.',
       sourceName: 'Verified property source',
@@ -311,6 +389,8 @@ test('business API supports moderated opportunities, alerts, groups, trades, and
     })
   });
   assert.equal(externalProperty.response.status, 201);
+  assert.equal(externalProperty.body.listing.countryCode, 'NG');
+  assert.equal(externalProperty.body.listing.currency, 'NGN');
   assert.equal(externalProperty.body.matchedInvestors, 1);
   assert.equal(externalProperty.body.notifications[0].status, 'disabled');
   const publicListings = await jsonRequest(baseUrl, '/listings');
@@ -318,6 +398,45 @@ test('business API supports moderated opportunities, alerts, groups, trades, and
   assert.equal(externalListing.price, 5000000);
   assert.equal(externalListing.sourceVerified, true);
   assert.equal(externalListing.sourceUrl, 'https://properties.example.test/listing/34');
+
+  const externalUkProperty = await jsonRequest(baseUrl, '/admin/external-property-listings', {
+    method: 'POST',
+    token: adminToken,
+    body: JSON.stringify({
+      title: 'Reviewed UK apartment listing',
+      type: 'sale',
+      propertyType: 'Apartment',
+      location: 'London',
+      countryCode: 'GB',
+      price: 250000,
+      currency: 'NGN',
+      description: 'Country determines the source currency.',
+      sourceName: 'Verified international source',
+      sourceUrl: 'https://properties.example.test/listing/uk-35'
+    })
+  });
+  assert.equal(externalUkProperty.response.status, 201);
+  assert.equal(externalUkProperty.body.listing.countryCode, 'GB');
+  assert.equal(externalUkProperty.body.listing.currency, 'GBP');
+
+  const legacyUsdProperty = await jsonRequest(baseUrl, '/admin/external-property-listings', {
+    method: 'POST',
+    token: adminToken,
+    body: JSON.stringify({
+      title: 'Legacy USD property listing',
+      type: 'sale',
+      propertyType: 'Apartment',
+      location: 'International location',
+      price: 250000,
+      currency: 'USD',
+      description: 'Legacy currency-only request remains supported.',
+      sourceName: 'Legacy property source',
+      sourceUrl: 'https://properties.example.test/listing/usd-36'
+    })
+  });
+  assert.equal(legacyUsdProperty.response.status, 201);
+  assert.equal(legacyUsdProperty.body.listing.countryCode, null);
+  assert.equal(legacyUsdProperty.body.listing.currency, 'USD');
 
   const interest = await jsonRequest(baseUrl, `/investment-opportunities/${external.body.opportunity.id}/interest`, {
     method: 'POST',
@@ -504,6 +623,64 @@ test('business API supports moderated opportunities, alerts, groups, trades, and
   const updatedRequests = await jsonRequest(baseUrl, '/cleaning-requests', { token: investorToken });
   assert.equal(updatedRequests.body.requests[0].status, 'acknowledged');
 
+  const submittedReport = await jsonRequest(baseUrl, '/reports', {
+    method: 'POST',
+    token: investorToken,
+    body: JSON.stringify({
+      listingId: null,
+      listingTitle: 'General concern',
+      reason: 'Inaccurate information',
+      email: 'investor@propinet.test'
+    })
+  });
+  assert.equal(submittedReport.response.status, 201);
+  let reportDashboard = await jsonRequest(baseUrl, '/admin/dashboard', { token: adminToken });
+  let savedReport = reportDashboard.body.reports.find(report => report.id === submittedReport.body.id);
+  assert.equal(savedReport.status, 'new');
+  assert.equal(reportDashboard.body.stats.pendingReports, 1);
+  const unauthorizedReportReview = await jsonRequest(baseUrl, `/admin/reports/${submittedReport.body.id}/review`, {
+    method: 'POST',
+    token: investorToken,
+    body: JSON.stringify({ status: 'reviewed', notes: '' })
+  });
+  assert.equal(unauthorizedReportReview.response.status, 403);
+  const markReportReviewed = await jsonRequest(baseUrl, `/admin/reports/${submittedReport.body.id}/review`, {
+    method: 'POST',
+    token: adminToken,
+    body: JSON.stringify({ status: 'reviewed', notes: 'Checked the report details.' })
+  });
+  assert.equal(markReportReviewed.response.status, 200);
+  reportDashboard = await jsonRequest(baseUrl, '/admin/dashboard', { token: adminToken });
+  savedReport = reportDashboard.body.reports.find(report => report.id === submittedReport.body.id);
+  assert.equal(savedReport.status, 'reviewed');
+  assert.equal(savedReport.reviewedByName, 'System Administrator');
+  assert.ok(savedReport.reviewed_at);
+  assert.equal(savedReport.review_notes, 'Checked the report details.');
+  const missingResolutionNote = await jsonRequest(baseUrl, `/admin/reports/${submittedReport.body.id}/review`, {
+    method: 'POST',
+    token: adminToken,
+    body: JSON.stringify({ status: 'resolved', notes: '  ' })
+  });
+  assert.equal(missingResolutionNote.response.status, 400);
+  const resolveReport = await jsonRequest(baseUrl, `/admin/reports/${submittedReport.body.id}/review`, {
+    method: 'POST',
+    token: adminToken,
+    body: JSON.stringify({ status: 'resolved', notes: 'Corrected the listing information.' })
+  });
+  assert.equal(resolveReport.response.status, 200);
+  reportDashboard = await jsonRequest(baseUrl, '/admin/dashboard', { token: adminToken });
+  savedReport = reportDashboard.body.reports.find(report => report.id === submittedReport.body.id);
+  assert.equal(savedReport.status, 'resolved');
+  assert.ok(savedReport.resolved_at);
+  assert.equal(savedReport.resolution_notes, 'Corrected the listing information.');
+  assert.equal(reportDashboard.body.stats.pendingReports, 0);
+  const repeatedResolution = await jsonRequest(baseUrl, `/admin/reports/${submittedReport.body.id}/review`, {
+    method: 'POST',
+    token: adminToken,
+    body: JSON.stringify({ status: 'resolved', notes: 'Repeated resolution.' })
+  });
+  assert.equal(repeatedResolution.response.status, 409);
+
   const mechanicListing = await jsonRequest(baseUrl, '/listings', {
     method: 'POST',
     token: investorToken,
@@ -534,4 +711,41 @@ test('business API supports moderated opportunities, alerts, groups, trades, and
     })
   });
   assert.equal(invalidExternal.response.status, 400);
+
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const invalidLogin = await jsonRequest(baseUrl, '/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ email: 'throttled-login@propinet.test', password: 'incorrect-password' })
+    });
+    assert.equal(invalidLogin.response.status, 401);
+  }
+  const limitedLogin = await jsonRequest(baseUrl, '/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'throttled-login@propinet.test', password: 'incorrect-password' })
+  });
+  assert.equal(limitedLogin.response.status, 429);
+  assert.equal(limitedLogin.response.headers.get('retry-after'), '900');
+
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    const invalidRegistration = await jsonRequest(baseUrl, '/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: 'Invalid Role',
+        email: `invalid-role-${attempt}@propinet.test`,
+        password: 'strong-test-password',
+        role: 'unsupported'
+      })
+    });
+    assert.equal(invalidRegistration.response.status, 400);
+  }
+  const limitedRegistration = await jsonRequest(baseUrl, '/auth/register', {
+    method: 'POST',
+    body: JSON.stringify({
+      name: 'Rate Limited',
+      email: 'rate-limited@propinet.test',
+      password: 'strong-test-password',
+      role: 'buyer'
+    })
+  });
+  assert.equal(limitedRegistration.response.status, 429);
 });

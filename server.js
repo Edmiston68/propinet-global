@@ -1,4 +1,18 @@
 require('dotenv').config();
+const {
+  isProductionEnvironment,
+  parseTrustProxySetting,
+  validateJwtSecretEnvironment
+} = require('./src/runtime-environment');
+const { parseAllowedOrigins } = require('./src/origins');
+const port = Number(process.env.PORT || 3000);
+const productionEnvironment = isProductionEnvironment(process.env);
+validateJwtSecretEnvironment(process.env);
+const trustProxy = parseTrustProxySetting(process.env.TRUST_PROXY);
+const allowedOrigins = parseAllowedOrigins(process.env.CORS_ORIGIN, {
+  port,
+  production: productionEnvironment
+});
 const express = require('express');
 const cors = require('cors');
 const morgan = require('morgan');
@@ -12,15 +26,14 @@ const {
 const db = require('./src/db');
 const businessRouter = require('./src/business');
 const monetizationRouter = require('./src/monetization');
-const { registerUser, loginUser, requireAuth, requireAdmin, getUserById, sanitizeUser } = require('./src/auth');
+const { registerUser, loginUser, AuthError, requireAuth, requireAdmin, getUserById, sanitizeUser } = require('./src/auth');
+const { countryCurrency } = require('./currency-data');
+const { createAuthRateLimits } = require('./src/auth-rate-limit');
+const asyncHandler = require('./src/async-handler');
 
 const app = express();
-const port = Number(process.env.PORT || 3000);
-const allowedOrigins = new Set([
-  `http://localhost:${port}`,
-  `http://127.0.0.1:${port}`,
-  ...(process.env.CORS_ORIGIN || '').split(',').map((value) => value.trim()).filter(Boolean)
-]);
+const authRateLimits = createAuthRateLimits();
+app.set('trust proxy', trustProxy);
 
 app.use(cors({
   origin: (origin, callback) => {
@@ -28,7 +41,9 @@ app.use(cors({
       callback(null, true);
       return;
     }
-    callback(new Error('CORS not allowed for this origin'));
+    const error = new Error('CORS not allowed for this origin');
+    error.status = 403;
+    callback(error);
   },
   credentials: true
 }));
@@ -49,6 +64,14 @@ app.get('/app.js', (_req, res) => {
   res.sendFile(path.join(__dirname, 'app.js'));
 });
 
+app.get('/currency-data.js', (_req, res) => {
+  res.sendFile(path.join(__dirname, 'currency-data.js'));
+});
+
+app.get('/phone-data.js', (_req, res) => {
+  res.sendFile(path.join(__dirname, 'phone-data.js'));
+});
+
 app.get('/styles.css', (_req, res) => {
   res.sendFile(path.join(__dirname, 'styles.css'));
 });
@@ -63,8 +86,9 @@ const safeListing = (listing) => ({
   type: listing.type,
   propertyType: listing.property_type,
   location: listing.location,
+  countryCode: listing.country_code || null,
   price: Number(listing.price || 0),
-  currency: listing.currency || 'NGN',
+  currency: listing.currency || countryCurrency(listing.country_code) || 'NGN',
   suffix: listing.type === 'rent' || listing.type === 'lease' ? ' / year' : '',
   beds: listing.beds,
   baths: listing.baths,
@@ -91,23 +115,25 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true, service: 'propinet-global-api', timestamp: new Date().toISOString() });
 });
 
-app.post('/api/auth/register', async (req, res) => {
+app.post('/api/auth/register', authRateLimits.register, asyncHandler(async (req, res) => {
   try {
     const result = await registerUser(req.body || {});
     res.status(201).json(result);
   } catch (error) {
+    if (!(error instanceof AuthError)) throw error;
     res.status(400).json({ message: error.message || 'Registration failed.' });
   }
-});
+}));
 
-app.post('/api/auth/login', async (req, res) => {
+app.post('/api/auth/login', authRateLimits.login, asyncHandler(async (req, res) => {
   try {
     const result = await loginUser(req.body || {});
     res.json(result);
   } catch (error) {
+    if (!(error instanceof AuthError)) throw error;
     res.status(401).json({ message: error.message || 'Login failed.' });
   }
-});
+}));
 
 app.get('/api/auth/me', requireAuth, (req, res) => {
   const user = getUserById(req.user.sub);
@@ -135,11 +161,11 @@ app.get('/api/listings', (req, res) => {
       (SELECT p.display_name FROM subscriptions s
         JOIN monetization_plans p ON p.plan_key = s.plan_key
         WHERE s.user_id = l.owner_id AND s.status = 'active' AND datetime(s.ends_at) > CURRENT_TIMESTAMP
-          AND s.plan_key IN ('agent', 'builder', 'engineer', 'cleaner', 'mechanic', 'technician')
+          AND s.plan_key IN ('property_owner', 'agent', 'builder', 'engineer', 'cleaner', 'mechanic', 'technician')
         ORDER BY datetime(s.ends_at) DESC LIMIT 1) AS premium_plan
     FROM listings l
     WHERE l.status = 'active'
-    ORDER BY l.is_featured DESC, l.created_at DESC
+    ORDER BY l.is_featured DESC, CASE WHEN premium_plan IS NOT NULL THEN 1 ELSE 0 END DESC, l.created_at DESC
   `).all();
 
   res.json({ listings: rows.map(safeListing) });
@@ -155,7 +181,7 @@ app.get('/api/listings/:id', (req, res) => {
       (SELECT p.display_name FROM subscriptions s
         JOIN monetization_plans p ON p.plan_key = s.plan_key
         WHERE s.user_id = l.owner_id AND s.status = 'active' AND datetime(s.ends_at) > CURRENT_TIMESTAMP
-          AND s.plan_key IN ('agent', 'builder', 'engineer', 'cleaner', 'mechanic', 'technician')
+          AND s.plan_key IN ('property_owner', 'agent', 'builder', 'engineer', 'cleaner', 'mechanic', 'technician')
         ORDER BY datetime(s.ends_at) DESC LIMIT 1) AS premium_plan
     FROM listings l WHERE l.id = ? AND l.status = ?
   `).get(listingId, 'active');
@@ -165,21 +191,23 @@ app.get('/api/listings/:id', (req, res) => {
   res.json({ listing: safeListing(row) });
 });
 
-app.post('/api/listings', requireAuth, async (req, res) => {
-  const { title, type, propertyType, location, price, description, image, owner, contact, beds, baths, size } = req.body || {};
+app.post('/api/listings', requireAuth, asyncHandler(async (req, res) => {
+  const { title, type, propertyType, location, countryCode, price, description, image, owner, contact, beds, baths, size } = req.body || {};
   const allowedTypes = new Set([
     'sale', 'rent', 'lease', 'development', 'vehicle', 'machinery', 'mechanic', 'cleaning'
   ]);
+  const listingCountryCode = String(countryCode || 'NG').trim().toUpperCase();
+  const listingCurrency = countryCurrency(listingCountryCode);
 
-  if (!title || !allowedTypes.has(type) || !location || !description || !Number.isSafeInteger(Number(price || 0)) || Number(price || 0) < 0) {
-    return res.status(400).json({ message: 'Title, type, location and description are required.' });
+  if (!title || !allowedTypes.has(type) || !location || !listingCurrency || !description || !Number.isSafeInteger(Number(price || 0)) || Number(price || 0) < 0) {
+    return res.status(400).json({ message: 'Title, type, location, a supported property country, and description are required.' });
   }
 
   const insert = db.prepare(`
     INSERT INTO listings (
-      title, type, property_type, location, price, currency, description, image_url,
+      title, type, property_type, location, country_code, price, currency, description, image_url,
       contact_name, contact_phone, beds, baths, size, owner_id, status, is_verified, is_featured
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, 0)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, 0)
   `);
 
   const result = insert.run(
@@ -187,8 +215,9 @@ app.post('/api/listings', requireAuth, async (req, res) => {
     String(type).trim(),
     String(propertyType || '').trim(),
     String(location).trim(),
+    listingCountryCode,
     Number(price || 0),
-    'NGN',
+    listingCurrency,
     String(description).trim(),
     String(image || '').trim(),
     String(owner || '').trim(),
@@ -214,7 +243,7 @@ app.post('/api/listings', requireAuth, async (req, res) => {
     message: notificationSummary('Listing submitted for moderation.', notifications),
     notifications
   });
-});
+}));
 
 app.get('/api/admin/dashboard', requireAuth, requireAdmin, (req, res) => {
   const listings = db.prepare('SELECT * FROM listings ORDER BY created_at DESC').all();
@@ -226,9 +255,11 @@ app.get('/api/admin/dashboard', requireAuth, requireAdmin, (req, res) => {
     ORDER BY m.created_at DESC
   `).all();
   const reports = db.prepare(`
-    SELECT r.*, COALESCE(l.title, r.listing_title) AS listingTitle
+    SELECT r.*, COALESCE(l.title, r.listing_title) AS listingTitle,
+      reviewer.name AS reviewedByName
     FROM reports r
     LEFT JOIN listings l ON l.id = r.listing_id
+    LEFT JOIN users reviewer ON reviewer.id = r.reviewed_by
     ORDER BY r.created_at DESC
   `).all();
   const investmentOpportunities = db.prepare(`
@@ -250,6 +281,7 @@ app.get('/api/admin/dashboard', requireAuth, requireAdmin, (req, res) => {
       totalUsers: users.length,
       totalMessages: messages.length,
       totalReports: reports.length,
+      pendingReports: reports.filter((report) => report.status === 'new').length,
       pendingInvestmentOpportunities: investmentOpportunities.filter((item) => item.status === 'pending').length,
       pendingInvestmentOrders: investmentOrders.filter((item) => item.status === 'submitted').length
     },
@@ -260,6 +292,57 @@ app.get('/api/admin/dashboard', requireAuth, requireAdmin, (req, res) => {
     investmentOpportunities,
     investmentOrders
   });
+});
+
+app.post('/api/admin/reports/:id/review', requireAuth, requireAdmin, (req, res) => {
+  const reportId = Number(req.params.id);
+  const { status, notes } = req.body || {};
+  const reviewNotes = typeof notes === 'string' ? notes.trim() : '';
+  if (!Number.isSafeInteger(reportId) || reportId < 1) {
+    return res.status(400).json({ message: 'A valid report ID is required.' });
+  }
+  if (!['reviewed', 'resolved'].includes(status)) {
+    return res.status(400).json({ message: 'Report status must be reviewed or resolved.' });
+  }
+  if (reviewNotes.length > 2000 || (status === 'resolved' && !reviewNotes)) {
+    return res.status(400).json({ message: 'A resolution note of at most 2,000 characters is required to resolve a report.' });
+  }
+
+  const updateReport = db.transaction(() => {
+    const report = db.prepare('SELECT id, status FROM reports WHERE id = ?').get(reportId);
+    if (!report) return { error: 'not_found' };
+    if (
+      (status === 'reviewed' && report.status !== 'new')
+      || (status === 'resolved' && report.status !== 'reviewed')
+    ) return { error: 'invalid_transition' };
+
+    if (status === 'reviewed') {
+      db.prepare(`
+        UPDATE reports
+        SET status = 'reviewed', reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP,
+          review_notes = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE id = ? AND status = 'new'
+      `).run(req.user.sub, reviewNotes, reportId);
+    } else {
+      db.prepare(`
+        UPDATE reports
+        SET status = 'resolved', resolved_at = CURRENT_TIMESTAMP,
+          resolution_notes = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE id = ? AND status = 'reviewed'
+      `).run(reviewNotes, reportId);
+    }
+    db.prepare(`
+      INSERT INTO admin_audit_log (actor_id, action, details)
+      VALUES (?, ?, ?)
+    `).run(req.user.sub, `report_${status}`, JSON.stringify({ reportId }));
+    return { status };
+  });
+  const result = updateReport();
+  if (result.error === 'not_found') return res.status(404).json({ message: 'Report not found.' });
+  if (result.error === 'invalid_transition') {
+    return res.status(409).json({ message: 'Reports must be reviewed before resolution and cannot be changed after resolution.' });
+  }
+  res.json({ status: result.status, message: `Report marked ${result.status}.` });
 });
 
 app.delete('/api/admin/users/:id', requireAuth, requireAdmin, (req, res) => {
@@ -338,7 +421,7 @@ app.post('/api/admin/listings/:id/remove', requireAuth, requireAdmin, (req, res)
   res.json({ message: 'Listing removed.' });
 });
 
-app.post('/api/messages', requireAuth, async (req, res) => {
+app.post('/api/messages', requireAuth, asyncHandler(async (req, res) => {
   const { listingId, message } = req.body || {};
   const parsedListingId = Number(listingId);
   const cleanMessage = typeof message === 'string' ? message.trim() : '';
@@ -382,7 +465,7 @@ app.post('/api/messages', requireAuth, async (req, res) => {
     message: notificationSummary('Enquiry saved.', notifications),
     notifications
   });
-});
+}));
 
 app.get('/api/messages', requireAuth, (req, res) => {
   const rows = db.prepare(`
@@ -447,7 +530,7 @@ app.patch('/api/messages/:id', requireAuth, (req, res) => {
   });
 });
 
-app.post('/api/reports', requireAuth, async (req, res) => {
+app.post('/api/reports', requireAuth, asyncHandler(async (req, res) => {
   const { listingId, listingTitle, reason, email } = req.body || {};
   const parsedListingId = listingId == null ? null : Number(listingId);
 
@@ -491,7 +574,7 @@ app.post('/api/reports', requireAuth, async (req, res) => {
     message: notificationSummary('Report saved for moderation.', notifications),
     notifications
   });
-});
+}));
 
 app.post('/api/saved-listings/:listingId', requireAuth, (req, res) => {
   const listingId = Number(req.params.listingId);
@@ -537,11 +620,27 @@ app.get('*', (_req, res) => {
 });
 
 app.use((error, _req, res, _next) => {
-  console.error(error);
-  res.status(500).json({ message: 'Internal server error.' });
+  const status = Number.isInteger(error.status) && error.status >= 400 && error.status < 500
+    ? error.status
+    : 500;
+  if (status >= 500) console.error(error);
+  const message = status === 403
+    ? error.message
+    : status === 413
+      ? 'Request body is too large.'
+      : status === 400
+        ? 'Invalid request body.'
+        : status >= 500 ? 'Internal server error.' : 'Invalid request.';
+  res.status(status).json({ message });
 });
 
-app.listen(port, () => {
-  console.log(`Propinet Global API running on http://localhost:${port}`);
+let server;
+const onListening = () => {
+  const address = server.address();
+  const listeningPort = address && typeof address === 'object' ? address.port : port;
+  console.log(`Propinet Global API running on http://localhost:${listeningPort}`);
   logNotificationConfiguration();
-});
+};
+server = productionEnvironment
+  ? app.listen(port, onListening)
+  : app.listen(port, process.env.HOST, onListening);

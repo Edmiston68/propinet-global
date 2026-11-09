@@ -1,6 +1,8 @@
 const STORAGE = {
   messages: "propinet-messages-v1",
-  saved: "propinet-saved-v1"
+  saved: "propinet-saved-v1",
+  displayCurrency: "propinet-display-currency-v1",
+  exchangeRates: "propinet-exchange-rates-v1"
 };
 const configuredApiBase = window.PROPINET_API_BASE_URL?.replace(/\/+$/, "");
 const API_BASE = `${configuredApiBase || ""}/api`;
@@ -16,8 +18,11 @@ const initialListings = [
   { id: "p-107", type: "rent", propertyType: "Apartment", title: "Bright two-bedroom in the Garden City", location: "New GRA, Port Harcourt", price: 4800000, currency: "NGN", suffix: " / year", beds: 2, baths: 2, size: "2-bedroom apartment", image: photo("photo-1600210492486-724fe5c67fb0"), description: "Illustrative sample listing. Well-laid-out apartment near everyday amenities. Ask about power, water, service charges, lease duration and inspection before making any payment.", verified: false, sample: true, status: "sample", owner: "Sample property owner", contact: "2348000000000", featured: false },
   { id: "p-108", type: "lease", propertyType: "Commercial", title: "Open-plan commercial space", location: "Yaba, Lagos", price: 18000000, currency: "NGN", suffix: " / year", beds: 0, baths: 2, size: "1,760 sq ft", image: photo("photo-1497366754035-f200968a6e72"), description: "Illustrative sample listing. Flexible commercial space suited to an office, studio or retail concept. Confirm permitted use, lease terms, service charges and fit-out conditions with the owner.", verified: false, sample: true, status: "sample", owner: "Sample property owner", contact: "2348000000000", featured: false },
   { id: "p-109", type: "development", propertyType: "Professional service", title: "Architecture, planning and design", location: "Lagos · Available nationwide", price: 0, currency: "", suffix: "", beds: null, baths: null, size: "Architecture & planning", image: photo("photo-1487958449943-2429e8be8625"), description: "Illustrative sample listing. Architecture practice offering feasibility, planning and design services for residential and mixed-use projects. Check credentials and references directly.", verified: false, sample: true, status: "sample", owner: "Sample professional", contact: "2348000000000", featured: true },
-  { id: "p-110", type: "machinery", propertyType: "Machinery", title: "Heavy equipment maintenance", location: "Lagos · Ogun · Oyo", price: 0, currency: "", suffix: "", beds: null, baths: null, size: "Equipment servicing", image: photo("photo-1581092160562-40aa08e78837"), description: "Illustrative sample listing. Heavy equipment service for planned maintenance and site call-outs. Confirm qualifications, coverage area, availability and rates directly.", verified: false, sample: true, status: "sample", owner: "Sample service provider", contact: "2348000000000", featured: false }
-];
+  { id: "p-110", type: "machinery", propertyType: "Machinery", title: "Heavy equipment maintenance", location: "Lagos · Ogun · Oyo", price: 0, currency: "", suffix: "", beds: null, baths: null, size: "Equipment servicing", image: photo("photo-1581092160562-40aa08e78837"), description: "Illustrative sample listing. Heavy equipment service for planned maintenance and site call-outs. Confirm qualifications, coverage area, availability and rates directly.", verified: false, sample: true, status: "sample", owner: "Sample service provider", contact: "2348000000000", featured: false },
+  { id: "p-111", type: "sale", propertyType: "Apartment", title: "Illustrative London apartment", location: "London, United Kingdom", countryCode: "GB", price: 475000, currency: "GBP", suffix: "", beds: 2, baths: 2, size: "2-bedroom apartment", image: photo("photo-1600210492486-724fe5c67fb0"), description: "Illustrative international sample, not a live offer. Confirm ownership, title, taxes, fees, availability and all details directly with a verified local professional.", verified: false, sample: true, status: "sample", owner: "Sample international listing", contact: "", featured: false },
+  { id: "p-112", type: "sale", propertyType: "House", title: "Illustrative New York townhouse", location: "Brooklyn, New York, United States", countryCode: "US", price: 685000, currency: "USD", suffix: "", beds: 3, baths: 2, size: "3-bedroom townhouse", image: photo("photo-1600607687939-ce8a6c25118c"), description: "Illustrative international sample, not a live offer. Confirm ownership, title, taxes, fees, availability and all details directly with a verified local professional.", verified: false, sample: true, status: "sample", owner: "Sample international listing", contact: "", featured: false },
+  { id: "p-113", type: "rent", propertyType: "Apartment", title: "Illustrative Paris rental", location: "Paris, France", countryCode: "FR", price: 2400, currency: "EUR", suffix: " / month", beds: 2, baths: 1, size: "2-bedroom apartment", image: photo("photo-1600566753086-00f18fb6b3ea"), description: "Illustrative international sample, not a live offer. Confirm lease terms, fees, availability and all details directly with a verified local professional.", verified: false, sample: true, status: "sample", owner: "Sample international listing", contact: "", featured: false }
+].map(listing => ({ ...listing, countryCode: listing.countryCode || "NG" }));
 
 const categoryConfig = {
   buy: { types: ["sale"], title: "Places worth a closer look", subtitle: "A few thoughtful finds, selected for you." },
@@ -63,6 +68,31 @@ let currentUser = (() => {
   }
 })();
 let activeCategory = "buy";
+const CURRENCY_DATA = window.PROPINET_CURRENCY_DATA;
+const supportedCurrencies = [...new Set(Object.values(CURRENCY_DATA.countries).map(country => country.currency))].sort();
+const PRICE_LIMITS = {
+  NGN: [25000000, 50000000, 100000000, 250000000, 500000000],
+  USD: [50000, 100000, 250000, 500000, 1000000],
+  GBP: [50000, 100000, 250000, 500000, 1000000],
+  EUR: [50000, 100000, 250000, 500000, 1000000]
+};
+let displayCurrency = (() => {
+  try {
+    const saved = localStorage.getItem(STORAGE.displayCurrency);
+    return saved === "LISTING" || supportedCurrencies.includes(saved) ? saved : "NGN";
+  } catch {
+    return "NGN";
+  }
+})();
+let exchangeRates = (() => {
+  try {
+    const saved = JSON.parse(localStorage.getItem(STORAGE.exchangeRates) || "{}");
+    return saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
+  } catch {
+    return {};
+  }
+})();
+let fxRequestId = 0;
 let activeAdminTab = "listings";
 let listingsLoading = true;
 let adminDashboard = null;
@@ -76,14 +106,29 @@ const $ = (selector, root = document) => root.querySelector(selector);
 const dialog = $("#appDialog");
 const dialogContent = $("#dialogContent");
 const escapeHtml = (value = "") => String(value).replace(/[&<>"']/g, character => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[character]);
-const money = (listing) => listing.price ? `₦${Number(listing.price).toLocaleString("en-NG")}${listing.suffix || ""}` : "Contact for a quote";
-const whatsappUrl = (listing) => {
-  const phone = String(listing.contact || "").replace(/\D/g, "");
-  if (!phone) return "";
-  const internationalPhone = phone.startsWith("0") ? `234${phone.slice(1)}` : phone.startsWith("234") ? phone : phone;
-  const message = `Hello, I saw your listing on PROPINET GLOBAL: ${listing.title} in ${listing.location}. Is it available?`;
-  return `https://wa.me/${internationalPhone}?text=${encodeURIComponent(message)}`;
+const sourceCurrency = listing => listing.currency || CURRENCY_DATA.countryCurrency(listing.countryCode) || "NGN";
+const money = listing => listing.price ? `${formatCurrency(listing.price, sourceCurrency(listing))}${listing.suffix || ""}` : "Contact for a quote";
+const displayAmount = listing => {
+  if (!listing.price || displayCurrency === "LISTING") return null;
+  return CURRENCY_DATA.convertEstimate(listing.price, sourceCurrency(listing), displayCurrency, exchangeRates);
 };
+const displayPriceMarkup = listing => {
+  const original = money(listing);
+  if (!listing.price || displayCurrency === "LISTING") return escapeHtml(original);
+  const estimate = displayAmount(listing);
+  if (!estimate) return `${escapeHtml(original)}<small class="price-estimate">Conversion unavailable · original listing price</small>`;
+  if (!estimate.estimated) return `${escapeHtml(original)}<small class="price-estimate">Original listing price</small>`;
+  return `${escapeHtml(`${formatCurrency(estimate.amount, displayCurrency)}${listing.suffix || ""}`)}<small class="price-estimate"><span class="price-estimate-label">Estimated conversion</span> · Listed at ${escapeHtml(original)}</small>`;
+};
+const countryOptionsMarkup = selectedCode => Object.entries(CURRENCY_DATA.countries)
+  .sort(([, first], [, second]) => first.name.localeCompare(second.name))
+  .map(([code, country]) => `<option value="${code}" ${code === selectedCode ? "selected" : ""}>${escapeHtml(country.name)} (${country.currency})</option>`)
+  .join("");
+const countryFilterOptionsMarkup = () => `<option value="">Any country</option>${Object.entries(CURRENCY_DATA.countries)
+  .sort(([, first], [, second]) => first.name.localeCompare(second.name))
+  .map(([code, country]) => `<option value="${code}">${escapeHtml(country.name)}</option>`)
+  .join("")}`;
+const whatsappUrl = listing => PHONE_DATA.whatsappUrl(listing);
 const typeLabel = type => ({
   sale: "For sale",
   rent: "For rent",
@@ -98,6 +143,8 @@ const propertyDetails = listing => [listing.beds ? `${listing.beds} beds` : "", 
 const apiListing = listing => ({
   ...listing,
   id: String(listing.id),
+  countryCode: listing.countryCode || null,
+  currency: listing.currency || CURRENCY_DATA.countryCurrency(listing.countryCode) || "NGN",
   backend: true,
   sample: Boolean(listing.sample),
   featured: Boolean(listing.featured),
@@ -168,11 +215,120 @@ function setMobileMenuOpen(isOpen) {
 
 function formatCurrency(amount, currency = "NGN") {
   try {
-    return new Intl.NumberFormat("en-NG", { style: "currency", currency, maximumFractionDigits: 0 }).format(Number(amount));
+    const locale = { NGN: "en-NG", USD: "en-US", GBP: "en-GB", EUR: "en-IE" }[currency] || "en-US";
+    return new Intl.NumberFormat(locale, { style: "currency", currency, maximumFractionDigits: 0 }).format(Number(amount));
   } catch (error) {
     console.warn("Could not format billing currency.", error);
     return `${currency} ${Number(amount).toLocaleString()}`;
   }
+}
+
+const FX_CACHE_MAX_AGE = 12 * 60 * 60 * 1000;
+const FX_CACHE_MAX_STALE = 7 * 24 * 60 * 60 * 1000;
+
+function usableExchangeRates() {
+  const now = Date.now();
+  return Object.fromEntries(Object.entries(exchangeRates).filter(([, entry]) => (
+    entry && Number.isFinite(entry.fetchedAt) && now - entry.fetchedAt <= FX_CACHE_MAX_STALE
+  )));
+}
+
+function updateCurrencyStatus() {
+  const note = $("#currencyEstimateNote");
+  if (!note) return;
+  if (displayCurrency === "LISTING") {
+    note.textContent = "Original listing prices are shown in each property's currency. Price filtering is disabled for mixed currencies.";
+    return;
+  }
+  const sources = [...new Set(listings.filter(listing => listing.price > 0).map(sourceCurrency))]
+    .filter(currency => currency !== displayCurrency);
+  const rates = usableExchangeRates();
+  const missing = sources.filter(currency => !rates[currency]?.rates?.[displayCurrency]);
+  if (missing.length) {
+    note.textContent = "Some conversion estimates are unavailable; original prices remain shown, and max-price filtering excludes those unconverted listings. Estimates do not change listing prices.";
+    return;
+  }
+  if (!sources.length) {
+    note.textContent = "Prices are shown in the listing currency. Original listing prices are unchanged.";
+    return;
+  }
+  const updateTimes = sources.map(currency => rates[currency].updatedAt).filter(Number.isFinite);
+  const updatedAt = updateTimes.length ? new Date(Math.min(...updateTimes)).toLocaleDateString() : "recent rates";
+  note.textContent = `Estimated ${displayCurrency} conversions from open.er-api.com, updated ${updatedAt}. Original listing prices are unchanged.`;
+}
+
+function updatePriceOptions() {
+  const priceSelect = $("#priceMax");
+  const currency = displayCurrency;
+  const previous = priceSelect.value;
+  const comparable = currency !== "LISTING";
+  priceSelect.disabled = !comparable;
+  $("#sortListings").querySelectorAll('option[value^="price-"]').forEach(option => { option.disabled = !comparable; });
+  if (!comparable) $("#sortListings").value = "featured";
+  $("#priceMaxLabel").textContent = comparable ? `Max price (${currency})` : "Max price (as listed)";
+  const limits = PRICE_LIMITS[currency] || [1000, 5000, 10000, 50000, 100000];
+  priceSelect.innerHTML = `<option value="">Any price</option>${comparable ? limits.map(limit => `<option value="${limit}">${escapeHtml(formatCurrency(limit, currency))}</option>`).join("") : ""}`;
+  if (comparable && limits.some(limit => String(limit) === previous)) priceSelect.value = previous;
+  else priceSelect.value = "";
+}
+
+function initializeCurrencyControls() {
+  const select = $("#displayCurrency");
+  select.innerHTML = `<option value="LISTING">As listed</option>${supportedCurrencies.map(currency => `<option value="${currency}">${currency}</option>`).join("")}`;
+  select.value = displayCurrency;
+  $("#countryFilter").innerHTML = countryFilterOptionsMarkup();
+  updatePriceOptions();
+  updateCurrencyStatus();
+}
+
+async function refreshExchangeRates() {
+  if (displayCurrency === "LISTING") {
+    updateCurrencyStatus();
+    return;
+  }
+  const requestId = ++fxRequestId;
+  const sourceCurrencies = [...new Set(listings.filter(listing => listing.price > 0).map(sourceCurrency))]
+    .filter(currency => currency !== displayCurrency);
+  if (!sourceCurrencies.length) {
+    updateCurrencyStatus();
+    return;
+  }
+
+  $("#currencyEstimateNote").textContent = "Loading daily exchange-rate estimates. Original listing prices are unchanged.";
+  await Promise.all(sourceCurrencies.map(async currency => {
+    const cached = exchangeRates[currency];
+    if (cached?.rates?.[displayCurrency] && Number.isFinite(cached.fetchedAt) && Date.now() - cached.fetchedAt < FX_CACHE_MAX_AGE) return;
+    try {
+      const response = await fetch(`https://open.er-api.com/v6/latest/${encodeURIComponent(currency)}`, {
+        signal: AbortSignal.timeout(10000)
+      });
+      if (!response.ok) throw new Error(`Exchange-rate service returned ${response.status}.`);
+      const payload = await response.json();
+      if (payload.result !== "success" || !payload.rates || !Number.isFinite(Number(payload.rates[displayCurrency]))) {
+        throw new Error("Exchange-rate data was unavailable.");
+      }
+      exchangeRates[currency] = {
+        rates: payload.rates,
+        updatedAt: Number(payload.time_last_update_unix) * 1000 || Date.now(),
+        fetchedAt: Date.now()
+      };
+    } catch (error) {
+      console.warn(`Could not load ${currency} exchange-rate estimates.`, error);
+    }
+  }));
+
+  if (requestId !== fxRequestId) return;
+  try { localStorage.setItem(STORAGE.exchangeRates, JSON.stringify(exchangeRates)); } catch (error) {
+    console.warn("Could not cache exchange-rate estimates.", error);
+  }
+  updateCurrencyStatus();
+  renderListings();
+}
+
+function updateListingCurrencyLabel(countrySelectId, priceLabelId) {
+  const countryCode = $(`#${countrySelectId}`)?.value || "NG";
+  const currency = CURRENCY_DATA.countryCurrency(countryCode) || "NGN";
+  $(`#${priceLabelId}`).textContent = `Price (${currency}, optional for services)`;
 }
 
 function renderPlanCards() {
@@ -204,6 +360,42 @@ async function loadPlanCatalog() {
     const planGrid = $("#planGrid");
     if (planGrid) planGrid.innerHTML = '<article class="plan-card plan-free"><span class="section-kicker">ALWAYS FREE</span><h3>Basic account</h3><p class="plan-price">₦0 <small>forever</small></p><ul><li>Free registration and basic account</li><li>Browse and search properties and services</li><li>Submit listings, enquiries and investment interests</li></ul><button class="button button-outline" data-action="account">Create a free account</button></article><p class="plan-loading">Premium pricing is available when the Propinet API is connected.</p>';
   }
+}
+
+async function loadAdvertising() {
+  const slots = {
+    home: $("#homeAdvertisingGrid"),
+    properties: $("#propertyAdvertisingGrid")
+  };
+  if (!slots.home || !slots.properties) return;
+  try {
+    const result = await apiRequest("/monetization/advertisements");
+    for (const [placement, grid] of Object.entries(slots)) {
+      const campaigns = result.campaigns.filter(campaign => campaign.placement === placement);
+      grid.innerHTML = campaigns.length ? campaigns.map(campaign => `<a class="advertising-card" href="${escapeHtml(campaign.destinationUrl)}" target="_blank" rel="noopener noreferrer">
+        <img src="${escapeHtml(campaign.imageUrl)}" alt="" loading="lazy" />
+        <span class="advertising-copy"><span class="section-kicker">SPONSORED · ${escapeHtml(placement === "home" ? "PARTNER" : "PROPERTY")}</span><strong>${escapeHtml(campaign.title)}</strong><span>${escapeHtml(campaign.description)}</span><span class="advertising-cta">Learn more ↗</span></span>
+      </a>`).join("") : '<p class="plan-loading">No sponsored campaigns are currently running in this placement.</p>';
+    }
+  } catch (error) {
+    console.warn("Sponsored campaigns could not be loaded.", error);
+    for (const grid of Object.values(slots)) grid.innerHTML = '<p class="plan-loading">Sponsored campaigns are temporarily unavailable.</p>';
+  }
+}
+
+function openCampaignSubmission() {
+  if (!requireLogin("Log in to submit an advertising campaign.")) return;
+  openDialog(`<div class="dialog-shell">${dialogHeader("SPONSORED CAMPAIGN", "Advertise with Propinet")}
+    <div class="dialog-note">Submit a business or property-related campaign for review. If approved, you will receive a one-time NGN invoice for a 30-day placement. Your campaign appears only after verified payment; no automatic renewal is used.</div>
+    <form class="dialog-form" id="promotionalCampaignForm">
+      <label class="form-field full"><span>Campaign title</span><input name="title" required maxlength="100" /></label>
+      <label class="form-field full"><span>Short description</span><textarea name="description" required maxlength="500"></textarea></label>
+      <label class="form-field full"><span>Campaign image (HTTPS URL)</span><input name="imageUrl" type="url" required placeholder="https://example.com/campaign.jpg" /></label>
+      <label class="form-field full"><span>Destination (HTTPS URL)</span><input name="destinationUrl" type="url" required placeholder="https://example.com" /></label>
+      <label class="form-field full"><span>Placement</span><select name="placement"><option value="home">Homepage partner campaign</option><option value="properties">Property audience campaign</option></select></label>
+      <button class="button button-dark dialog-submit" type="submit">Submit for review</button>
+    </form>
+  </div>`);
 }
 
 function openSubscribeCheckout(planKey, period = planPeriod) {
@@ -262,9 +454,11 @@ async function openBilling() {
       <div class="admin-row-main"><strong>${escapeHtml(transaction.description)} · ${escapeHtml(transaction.status)}</strong><small>${escapeHtml(formatCurrency(transaction.amount, transaction.currency))} · ${escapeHtml(transaction.reference)} · ${escapeHtml(new Date(transaction.createdAt).toLocaleString())}</small></div>
       <div class="admin-row-actions">${transaction.status === "due" && billingAccount.payments.enabled ? `<button class="mini-button approve" data-action="pay-invoice" data-id="${transaction.id}">Review &amp; pay</button>` : ""}${transaction.status === "paid" ? `<button class="mini-button" data-action="receipt" data-id="${transaction.id}">Receipt</button>` : ""}</div>
     </div>`).join("") : '<div class="admin-empty">No billing transactions yet.</div>';
+    const campaigns = billingAccount.campaigns.length ? billingAccount.campaigns.map(campaign => `<div class="admin-row"><div class="admin-row-main"><strong>${escapeHtml(campaign.title)} · ${escapeHtml(campaign.status.replaceAll("_", " "))}</strong><small>${escapeHtml(campaign.placement)} placement${campaign.endsAt ? ` · Ends ${escapeHtml(new Date(campaign.endsAt).toLocaleDateString())}` : ""}</small></div></div>`).join("") : '<div class="admin-empty">No sponsored campaigns submitted.</div>';
     if (dialog.open) openDialog(`<div class="dialog-shell">${dialogHeader("YOUR PROPINET ACCOUNT", "Subscriptions & receipts")}
       <div class="dialog-note">${active ? `Premium access: <strong>${escapeHtml(active.planName)}</strong>.` : "Your basic registration is free."} ${billingAccount.payments.enabled ? "Payments are configured." : escapeHtml(billingAccount.payments.reason)} Subscription renewal always requires a new checkout and your explicit consent.</div>
       <div class="admin-list">${subscriptionRows}</div><h3 class="billing-heading">Invoices &amp; transaction records</h3><div class="admin-list">${transactions}</div>
+      <h3 class="billing-heading">Sponsored campaigns</h3><div class="admin-list">${campaigns}</div>
       <button class="button button-outline" data-action="plans">Compare plans</button>
     </div>`);
   } catch (error) {
@@ -341,15 +535,25 @@ function renderListings() {
   }
   $("#listingGrid").removeAttribute("aria-busy");
   const location = $("#locationSearch").value.trim().toLowerCase();
+  const countryCode = $("#countryFilter").value;
   const selectedType = $("#propertyType").value;
   const maxPrice = Number($("#priceMax").value) || Infinity;
   let matches = listings.filter(listing => config.types.includes(listing.type) && listing.status !== "removed");
   if (location) matches = matches.filter(listing => `${listing.location} ${listing.title} ${listing.description}`.toLowerCase().includes(location));
+  if (countryCode) matches = matches.filter(listing => listing.countryCode === countryCode);
   if (selectedType) matches = matches.filter(listing => listing.propertyType === selectedType);
-  if (Number.isFinite(maxPrice)) matches = matches.filter(listing => listing.price > 0 && listing.price <= maxPrice);
+  if (Number.isFinite(maxPrice)) matches = matches.filter(listing => {
+    return CURRENCY_DATA.isWithinMaxPrice(
+      listing.price,
+      sourceCurrency(listing),
+      displayCurrency,
+      exchangeRates,
+      maxPrice
+    );
+  });
   const sort = $("#sortListings").value;
-  if (sort === "price-low") matches.sort((a, b) => (a.price || Infinity) - (b.price || Infinity));
-  if (sort === "price-high") matches.sort((a, b) => (b.price || 0) - (a.price || 0));
+  if (sort === "price-low") matches.sort((a, b) => (displayAmount(a)?.amount ?? Infinity) - (displayAmount(b)?.amount ?? Infinity));
+  if (sort === "price-high") matches.sort((a, b) => (displayAmount(b)?.amount ?? 0) - (displayAmount(a)?.amount ?? 0));
   if (sort === "featured") matches.sort((a, b) => Number(b.featured) - Number(a.featured));
   $("#resultCount").textContent = `${matches.length} ${matches.length === 1 ? "result" : "results"}`;
   $("#emptyState").hidden = matches.length > 0;
@@ -358,10 +562,10 @@ function renderListings() {
     const verified = listing.verified;
     const badge = listing.external && listing.sourceVerified
       ? "Source reviewed"
-      : listing.sample ? "Sample listing" : verified ? "Verified listing" : "Under review";
+      : listing.sample ? "Sample listing" : verified ? "Admin reviewed" : "Under review";
     return `<article class="listing-card" data-action="detail" data-id="${escapeHtml(listing.id)}" tabindex="0" aria-label="View details for ${escapeHtml(listing.title)}">
       <div class="card-image"><img src="${escapeHtml(listing.image)}" alt="${escapeHtml(listing.title)}" loading="lazy" /><span class="card-badge ${listing.sample || (!verified && !listing.sourceVerified) ? "pending" : ""}">${escapeHtml(badge)}</span><span class="card-category">${escapeHtml(typeLabel(listing.type))}</span><button class="save-button ${savedListings.includes(listing.id) ? "saved" : ""}" data-action="save" data-id="${escapeHtml(listing.id)}" aria-label="${savedListings.includes(listing.id) ? "Remove saved listing" : "Save listing"}" aria-pressed="${savedListings.includes(listing.id)}">${savedListings.includes(listing.id) ? "♥" : "♡"}</button></div>
-      <div class="card-body"><p class="card-price">${escapeHtml(money(listing))}</p><h3 class="card-title">${escapeHtml(listing.title)}</h3>${listing.premiumPlan ? `<span class="premium-plan-tag">${escapeHtml(listing.premiumPlan)} member</span>` : ""}<p class="card-location">${escapeHtml(listing.location)}</p><div class="card-meta">${details.length ? details.map(item => `<span>${escapeHtml(item)}</span>`).join("") : `<span>${escapeHtml(listing.size || listing.propertyType)}</span>`}</div>${whatsappUrl(listing) ? `<a class="whatsapp-link card-whatsapp" href="${escapeHtml(whatsappUrl(listing))}" target="_blank" rel="noopener noreferrer" data-action="whatsapp"><span aria-hidden="true">↗</span> Contact on WhatsApp</a>` : ""}</div>
+      <div class="card-body"><p class="card-price">${displayPriceMarkup(listing)}</p><h3 class="card-title">${escapeHtml(listing.title)}</h3>${listing.premiumPlan ? `<span class="premium-plan-tag">${escapeHtml(listing.premiumPlan)} member</span>` : ""}<p class="card-location">${escapeHtml(listing.location)}</p><div class="card-meta">${details.length ? details.map(item => `<span>${escapeHtml(item)}</span>`).join("") : `<span>${escapeHtml(listing.size || listing.propertyType)}</span>`}</div>${whatsappUrl(listing) ? `<a class="whatsapp-link card-whatsapp" href="${escapeHtml(whatsappUrl(listing))}" target="_blank" rel="noopener noreferrer" data-action="whatsapp"><span aria-hidden="true">↗</span> Contact on WhatsApp</a>` : ""}</div>
     </article>`;
   }).join("");
 }
@@ -381,6 +585,7 @@ async function loadListings() {
     showToast(`Could not load shared listings. Showing sample listings instead. ${error.message}`);
   } finally {
     listingsLoading = false;
+    void refreshExchangeRates();
     renderListings();
   }
 }
@@ -463,7 +668,7 @@ function openListingForm(type = "sale") {
   openDialog(`<div class="dialog-shell">${dialogHeader("MAKE A CONNECTION", "Share an opportunity")}
     <div class="dialog-note">Submissions are reviewed before publication. No property transaction, service booking, or payment is processed here.</div>
     <form class="dialog-form" id="listingForm"><label class="form-field"><span>Listing category</span><select name="type" required><option value="sale" ${defaultCategory === "sale" ? "selected" : ""}>Property for sale</option><option value="rent" ${defaultCategory === "rent" ? "selected" : ""}>Property for rent</option><option value="lease" ${defaultCategory === "lease" ? "selected" : ""}>Property for lease</option><option value="development" ${defaultCategory === "development" ? "selected" : ""}>Builder, engineer or developer</option><option value="cleaning" ${defaultCategory === "cleaning" ? "selected" : ""}>Cleaning service</option><option value="vehicle" ${defaultCategory === "vehicle" ? "selected" : ""}>Vehicle owner / listing</option><option value="machinery" ${defaultCategory === "machinery" ? "selected" : ""}>Machinery owner / listing</option><option value="mechanic" ${defaultCategory === "mechanic" ? "selected" : ""}>Mechanic / technician</option></select></label><label class="form-field"><span>Property / service type</span><select name="propertyType" required><option>House</option><option>Apartment</option><option>Land</option><option>Commercial</option><option>Builder / developer</option><option>Engineer / architect</option><option>Cleaning service</option><option>Vehicle</option><option>Machinery</option><option>Mechanic / technician</option></select></label>
-    <label class="form-field full"><span>Listing title</span><input name="title" placeholder="A clear, helpful title" required maxlength="90" /></label><label class="form-field"><span>Location</span><input name="location" placeholder="City, neighborhood" required /></label><label class="form-field"><span>Price (NGN, optional for services)</span><input name="price" type="number" min="0" step="1" placeholder="e.g. 25000000" /></label><label class="form-field"><span>Contact name</span><input name="owner" placeholder="Your name or business" required /></label><label class="form-field"><span>WhatsApp number</span><input name="contact" type="tel" placeholder="e.g. 08012345678 or +2348012345678" required /></label><label class="form-field full"><span>Photo URL (optional)</span><input name="image" type="url" placeholder="https://..." /></label><label class="form-field full"><span>Description</span><textarea name="description" placeholder="Share the details someone would need to know." required maxlength="1200"></textarea></label>
+    <label class="form-field full"><span>Listing title</span><input name="title" placeholder="A clear, helpful title" required maxlength="90" /></label><label class="form-field"><span>Property country</span><select name="countryCode" id="listingCountryCode" required>${countryOptionsMarkup("NG")}</select></label><label class="form-field"><span>Location</span><input name="location" placeholder="City, neighborhood" required /></label><label class="form-field"><span id="listingPriceCurrencyLabel">Price (NGN, optional for services)</span><input name="price" type="number" min="0" step="1" placeholder="e.g. 25000000" /></label><label class="form-field"><span>Contact name</span><input name="owner" placeholder="Your name or business" required /></label><label class="form-field"><span>WhatsApp number (use international format outside Nigeria)</span><input name="contact" type="tel" placeholder="e.g. 08012345678 or +442012345678" required /></label><label class="form-field full"><span>Photo URL (optional)</span><input name="image" type="url" placeholder="https://..." /></label><label class="form-field full"><span>Description</span><textarea name="description" placeholder="Share the details someone would need to know." required maxlength="1200"></textarea></label>
     <button class="button button-dark dialog-submit" type="submit">Submit for review <span aria-hidden="true">↗</span></button></form></div>`);
 }
 
@@ -471,9 +676,9 @@ function renderListingDetail(listing) {
   const detailItems = propertyDetails(listing);
   const canPromote = listing.backend && currentUser && Number(currentUser.id) === Number(listing.ownerId) && !listing.sample && !listing.external;
   openDialog(`<div class="dialog-shell">${dialogHeader(typeLabel(listing.type).toUpperCase(), listing.title)}
-    <img class="detail-image" src="${escapeHtml(listing.image)}" alt="${escapeHtml(listing.title)}" /><div class="detail-topline"><div><p class="detail-price">${escapeHtml(money(listing))}</p><h3 class="detail-title">${escapeHtml(listing.title)}</h3><span class="card-location">${escapeHtml(listing.location)}</span></div><span class="card-badge ${listing.sample || (!listing.verified && !listing.sourceVerified) ? "pending" : ""}">${listing.external && listing.sourceVerified ? "Source reviewed" : listing.sample ? "Sample listing" : listing.verified ? "Verified listing" : "Under review"}</span></div>
+    <img class="detail-image" src="${escapeHtml(listing.image)}" alt="${escapeHtml(listing.title)}" /><div class="detail-topline"><div><h3 class="detail-title">${escapeHtml(listing.title)}</h3><span class="card-location">${escapeHtml(listing.location)}</span></div><span class="card-badge ${listing.sample || (!listing.verified && !listing.sourceVerified) ? "pending" : ""}">${listing.external && listing.sourceVerified ? "Source reviewed" : listing.sample ? "Sample listing" : listing.verified ? "Verified listing" : "Under review"}</span></div>
     ${listing.premiumPlan ? `<p class="premium-plan-tag">${escapeHtml(listing.premiumPlan)} professional member</p>` : ""}
-    <div class="detail-meta">${detailItems.map(item => `<span>${escapeHtml(item)}</span>`).join("")}${!detailItems.length ? `<span>${escapeHtml(listing.propertyType)}</span>` : ""}</div><p class="detail-description">${escapeHtml(listing.description)}</p>${listing.external && listing.sourceUrl ? `<p class="dialog-footnote">Source reviewed by a Propinet administrator: <a href="${escapeHtml(listing.sourceUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(listing.sourceName)} ↗</a></p>` : ""}${whatsappUrl(listing) ? `<a class="button button-dark whatsapp-button" href="${escapeHtml(whatsappUrl(listing))}" target="_blank" rel="noopener noreferrer" data-action="whatsapp"><span aria-hidden="true">↗</span> Contact on WhatsApp</a>` : ""}<div class="dialog-note">${listing.sample ? "This is an illustrative sample listing. Confirm all details, ownership and availability independently." : "Independently confirm listing details, ownership, title documents, fees and availability before making any payment or commitment."}</div>
+    <div class="detail-meta">${detailItems.map(item => `<span>${escapeHtml(item)}</span>`).join("")}${!detailItems.length ? `<span>${escapeHtml(listing.propertyType)}</span>` : ""}${listing.countryCode && CURRENCY_DATA.countries[listing.countryCode] ? `<span>${escapeHtml(CURRENCY_DATA.countries[listing.countryCode].name)}</span>` : ""}</div><p class="detail-price">${displayPriceMarkup(listing)}</p><p class="detail-description">${escapeHtml(listing.description)}</p>${listing.external && listing.sourceUrl ? `<p class="dialog-footnote">Source reviewed by a Propinet administrator: <a href="${escapeHtml(listing.sourceUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(listing.sourceName)} ↗</a></p>` : ""}${whatsappUrl(listing) ? `<a class="button button-dark whatsapp-button" href="${escapeHtml(whatsappUrl(listing))}" target="_blank" rel="noopener noreferrer" data-action="whatsapp"><span aria-hidden="true">↗</span> Contact on WhatsApp</a>` : ""}<div class="dialog-note">${listing.sample ? "This is an illustrative sample listing. Confirm all details, ownership and availability independently." : "Independently confirm listing details, ownership, title documents, fees and availability before making any payment or commitment."}</div>
     ${listing.type === "cleaning" && listing.backend ? `<button class="button button-outline" data-action="cleaning-request" data-id="${escapeHtml(listing.id)}">Request cleaning service</button>` : ""}
     ${canPromote ? `<button class="button button-outline" data-action="feature-listing" data-id="${escapeHtml(listing.id)}">Promote this listing</button>` : ""}
     ${listing.external
@@ -572,30 +777,60 @@ function billingAdminRows(tab) {
     </div>`).join("") : '<div class="admin-empty">No paid subscriptions yet.</div>';
   }
   if (tab === "billing-ads") {
-    return monetization.advertisements.length ? monetization.advertisements.map(ad => `<div class="admin-row">
+    const featuredAds = monetization.advertisements.map(ad => `<div class="admin-row">
       <div class="admin-row-main"><strong>${escapeHtml(ad.listing_title)} · ${escapeHtml(ad.status)}</strong><small>${escapeHtml(ad.user_name)} (${escapeHtml(ad.user_email)}) · ${escapeHtml(ad.advertisement_type)} · ${escapeHtml(formatCurrency(ad.amount, ad.currency))} · payment ${escapeHtml(ad.payment_status)}${ad.ends_at ? ` · Ends ${escapeHtml(new Date(ad.ends_at).toLocaleDateString())}` : ""}</small></div>
       ${["active", "pending"].includes(ad.status) ? `<button class="mini-button" data-action="cancel-ad" data-id="${ad.id}">Cancel campaign</button>` : ""}
-    </div>`).join("") : '<div class="admin-empty">No paid advertisement campaigns yet.</div>';
+    </div>`);
+    const sponsoredCampaigns = monetization.promotionalCampaigns.map(campaign => `<div class="admin-row">
+      <div class="admin-row-main"><strong>${escapeHtml(campaign.title)} · ${escapeHtml(campaign.status.replaceAll("_", " "))}</strong><small>${escapeHtml(campaign.description)}<br />${escapeHtml(campaign.user_name)} (${escapeHtml(campaign.user_email)}) · ${escapeHtml(campaign.placement)} placement${campaign.payment_status ? ` · payment ${escapeHtml(campaign.payment_status)} · ${escapeHtml(formatCurrency(campaign.amount, campaign.currency))}` : ""}${campaign.ends_at ? ` · Ends ${escapeHtml(new Date(campaign.ends_at).toLocaleDateString())}` : ""}<br /><a href="${escapeHtml(campaign.destination_url)}" target="_blank" rel="noopener noreferrer">Review destination ↗</a></small></div>
+      <div class="admin-row-actions">${campaign.status === "review" ? `<button class="mini-button approve" data-action="review-campaign" data-decision="approved" data-id="${campaign.id}">Approve &amp; invoice</button><button class="mini-button" data-action="review-campaign" data-decision="rejected" data-id="${campaign.id}">Reject</button>` : ["awaiting_payment", "active"].includes(campaign.status) ? `<button class="mini-button" data-action="cancel-campaign" data-id="${campaign.id}">Cancel campaign</button>` : ""}</div>
+    </div>`);
+    const campaigns = [...sponsoredCampaigns, ...featuredAds];
+    return campaigns.length ? campaigns.join("") : '<div class="admin-empty">No advertising campaigns have been submitted.</div>';
   }
   if (tab === "billing-fees") {
     const users = (adminDashboard.users || []).filter(user => !user.isAdmin);
     const userOptions = users.map(user => `<option value="${user.id}">${escapeHtml(user.name)} · ${escapeHtml(user.email)}</option>`).join("");
     const opportunities = (adminDashboard.investmentOpportunities || []).filter(opportunity => opportunity.status === "active" && opportunity.owner_id);
     const opportunityOptions = opportunities.map(opportunity => `<option value="${opportunity.id}" data-owner="${opportunity.owner_id}">${escapeHtml(opportunity.title)} · ${escapeHtml(opportunity.location)}</option>`).join("");
+    const serviceBookings = monetization.serviceBookings || [];
+    const serviceOptions = serviceBookings.map(booking => `<option value="${booking.id}" data-owner="${booking.provider_id}">${escapeHtml(booking.service_title)} · ${escapeHtml(booking.requester_name)} · ${escapeHtml(new Date(booking.completed_at).toLocaleDateString())}</option>`).join("");
     const due = monetization.transactions.filter(transaction => transaction.status === "due");
-    return `<div class="dialog-note">Create a commission invoice only after confirming a completed sale, purchase, rental or lease and disclosing the agreed rate. Investment administration invoices require legally documented approval and are separate from investment principal.</div>
+    return `<div class="dialog-note">Property commissions require confirmation of a completed transaction. Service commissions are limited to customer-confirmed completed cleaning requests. Investment administration invoices require legally documented approval and are separate from investment principal.</div>
       <form class="billing-admin-form" id="monetizationChargeForm"><h3>Create an invoice</h3><div class="billing-settings-grid">
-        <label class="form-field"><span>Charge type</span><select name="type"><option value="commission">Property transaction commission</option><option value="investment_admin_fee">Investment administration fee</option></select></label>
+        <label class="form-field"><span>Charge type</span><select name="type"><option value="commission">Property transaction commission</option><option value="service_booking_commission">Completed service booking commission</option><option value="investment_admin_fee">Investment administration fee</option></select></label>
         <label class="form-field"><span>Account to invoice</span><select name="userId" required><option value="">Select account</option>${userOptions}</select></label>
         <label class="form-field commission-only"><span>Transaction type</span><select name="transactionType"><option value="sale">Sale</option><option value="purchase">Purchase</option><option value="rent">Rental</option><option value="lease">Lease</option></select></label>
+        <label class="form-field service-booking-only" hidden><span>Completed service booking</span><select name="serviceRequestId"><option value="">Select completed request</option>${serviceOptions}</select></label>
         <label class="form-field investment-only" hidden><span>Approved opportunity</span><select name="opportunityId"><option value="">Select opportunity</option>${opportunityOptions}</select></label>
-        <label class="form-field"><span>Transaction / investment principal (NGN)</span><input name="principalAmount" type="number" min="1" step="1" required /></label>
+        <label class="form-field"><span>Completed transaction amount (NGN)</span><input name="principalAmount" type="number" min="1" step="1" required /></label>
         <label class="form-field full"><span>Invoice description</span><input name="description" maxlength="240" required placeholder="e.g. Commission for completed property sale" /></label>
       </div><button class="button button-dark" type="submit">Create invoice</button></form>
       <h3 class="billing-heading">Unpaid invoices (${due.length})</h3>${due.length ? due.map(transaction => `<div class="admin-row"><div class="admin-row-main"><strong>${escapeHtml(transaction.userName)} · ${escapeHtml(transaction.description)}</strong><small>${escapeHtml(formatCurrency(transaction.amount, transaction.currency))} · ${escapeHtml(transaction.reference)}</small></div></div>`).join("") : '<div class="admin-empty">No invoices are due.</div>'}`;
   }
   const revenue = monetization.revenue.map(item => `${escapeHtml(item.currency)} ${Number(item.gross).toLocaleString()} from ${Number(item.transactions)} paid transaction(s)`).join(" · ") || "No confirmed revenue yet.";
-  return `<div class="dialog-note"><strong>Confirmed revenue:</strong> ${revenue}. Revenue includes provider-confirmed payments only.</div>${monetization.transactions.length ? monetization.transactions.map(transaction => `<div class="admin-row">
+  const revenueLabels = {
+    subscription: "Subscriptions",
+    featured_ad: "Featured listings",
+    promotional_campaign: "Sponsored campaigns",
+    commission: "Property commissions",
+    service_booking_commission: "Service commissions",
+    investment_admin_fee: "Investment administration fees"
+  };
+  const revenueStreams = new Map();
+  for (const item of monetization.revenueByType || []) {
+    const group = ["featured_ad", "promotional_campaign"].includes(item.type)
+      ? "Advertising"
+      : ["commission", "service_booking_commission"].includes(item.type)
+        ? "Commissions"
+        : revenueLabels[item.type] || item.type;
+    const key = `${group} · ${item.currency}`;
+    revenueStreams.set(key, (revenueStreams.get(key) || 0) + Number(item.gross));
+  }
+  const breakdown = revenueStreams.size
+    ? [...revenueStreams].map(([label, amount]) => `<span>${escapeHtml(label)}: ${escapeHtml(Number(amount).toLocaleString())}</span>`).join(" · ")
+    : "Subscriptions: none · Advertising: none · Commissions: none";
+  return `<div class="dialog-note"><strong>Confirmed revenue:</strong> ${revenue}.<br /><strong>By revenue stream:</strong> ${breakdown}. Revenue includes provider-confirmed payments only.</div>${monetization.transactions.length ? monetization.transactions.map(transaction => `<div class="admin-row">
     <div class="admin-row-main"><strong>${escapeHtml(transaction.userName)} · ${escapeHtml(transaction.description)} · ${escapeHtml(transaction.status)}</strong><small>${escapeHtml(transaction.userEmail)} · ${escapeHtml(formatCurrency(transaction.amount, transaction.currency))} · ${escapeHtml(transaction.reference)}${transaction.receiptNumber ? ` · Receipt ${escapeHtml(transaction.receiptNumber)}` : ""}</small></div>
   </div>`).join("") : '<div class="admin-empty">No billing transactions recorded yet.</div>'}`;
 }
@@ -614,7 +849,15 @@ function adminRows(tab) {
     return dashboardMessages.length ? [...dashboardMessages].reverse().map(message => `<div class="admin-row"><div class="admin-row-main"><strong>${escapeHtml(message.listingTitle || `Listing #${message.listing_id}`)}</strong><small>${escapeHtml(message.sender_name)} · ${escapeHtml(message.sender_email)} · ${escapeHtml(new Date(message.created_at).toLocaleDateString())}<br />${escapeHtml(message.message)}</small></div></div>`).join("") : `<div class="admin-empty">No enquiries yet. Messages sent from listing details will appear here.</div>`;
   }
   if (tab === "reports") {
-    return dashboardReports.length ? dashboardReports.map(report => `<div class="admin-row"><div class="admin-row-main"><strong>${escapeHtml(report.reason)}</strong><small>${escapeHtml(report.listingTitle || (report.listing_id ? `Listing #${report.listing_id}` : "General concern"))} · ${escapeHtml(report.email || "Visitor report")}</small></div><span class="result-count">${escapeHtml(new Date(report.created_at).toLocaleDateString())}</span></div>`).join("") : `<div class="admin-empty">No listing reports. Reports sent from the detail view will appear here.</div>`;
+    return dashboardReports.length ? dashboardReports.map(report => `<div class="admin-row enquiry-row">
+      <div class="admin-row-main"><strong>${escapeHtml(report.reason)} · ${escapeHtml(report.status)}</strong>
+        <small>${escapeHtml(report.listingTitle || (report.listing_id ? `Listing #${report.listing_id}` : "General concern"))} · ${escapeHtml(report.email || "Visitor report")} · Submitted ${escapeHtml(new Date(report.created_at).toLocaleString())}
+          ${report.reviewedByName ? `<br />Reviewed by ${escapeHtml(report.reviewedByName)} · ${escapeHtml(new Date(report.reviewed_at).toLocaleString())}${report.review_notes ? ` · ${escapeHtml(report.review_notes)}` : ""}` : ""}
+          ${report.resolved_at ? `<br />Resolved ${escapeHtml(new Date(report.resolved_at).toLocaleString())} · ${escapeHtml(report.resolution_notes)}` : ""}
+        </small>
+      </div>
+      <div class="admin-row-actions">${report.status === "new" ? `<button class="mini-button approve" data-action="review-report" data-id="${report.id}">Mark reviewed</button>` : ""}${report.status === "reviewed" ? `<button class="mini-button approve" data-action="resolve-report" data-id="${report.id}">Resolve</button>` : ""}</div>
+    </div>`).join("") : `<div class="admin-empty">No listing reports. Reports sent from the detail view will appear here.</div>`;
   }
   if (tab === "opportunities") {
     const pending = investmentOpportunities.filter(opportunity => opportunity.status === "pending");
@@ -643,7 +886,7 @@ function renderAdminDashboard(tab) {
       <button class="admin-tab ${tab === "orders" ? "active" : ""}" data-action="admin-tab" data-tab="orders" role="tab" aria-selected="${tab === "orders"}">Order requests (${stats.pendingInvestmentOrders || 0})</button>
       <button class="admin-tab ${tab === "users" ? "active" : ""}" data-action="admin-tab" data-tab="users" role="tab" aria-selected="${tab === "users"}">Users (${stats.totalUsers})</button>
       <button class="admin-tab ${tab === "messages" ? "active" : ""}" data-action="admin-tab" data-tab="messages" role="tab" aria-selected="${tab === "messages"}">Messages (${stats.totalMessages})</button>
-      <button class="admin-tab ${tab === "reports" ? "active" : ""}" data-action="admin-tab" data-tab="reports" role="tab" aria-selected="${tab === "reports"}">Reports (${stats.totalReports})</button>
+      <button class="admin-tab ${tab === "reports" ? "active" : ""}" data-action="admin-tab" data-tab="reports" role="tab" aria-selected="${tab === "reports"}">Reports (${stats.pendingReports || 0} pending / ${stats.totalReports} total)</button>
       <button class="admin-tab ${tab === "billing-config" ? "active" : ""}" data-action="admin-tab" data-tab="billing-config" role="tab" aria-selected="${tab === "billing-config"}">Billing setup</button>
       <button class="admin-tab ${tab === "billing-subscriptions" ? "active" : ""}" data-action="admin-tab" data-tab="billing-subscriptions" role="tab" aria-selected="${tab === "billing-subscriptions"}">Subscriptions</button>
       <button class="admin-tab ${tab === "billing-ads" ? "active" : ""}" data-action="admin-tab" data-tab="billing-ads" role="tab" aria-selected="${tab === "billing-ads"}">Advertisements</button>
@@ -723,8 +966,9 @@ function openExternalPropertyForm() {
       <label class="form-field full"><span>Listing title</span><input name="title" required maxlength="120" /></label>
       <label class="form-field"><span>Listing type</span><select name="type" required><option value="sale">For sale</option><option value="rent">For rent</option><option value="lease">For lease</option></select></label>
       <label class="form-field"><span>Property type</span><input name="propertyType" required maxlength="100" /></label>
+      <label class="form-field"><span>Property country</span><select name="countryCode" id="externalListingCountryCode" required>${countryOptionsMarkup("NG")}</select></label>
       <label class="form-field"><span>Location</span><input name="location" required maxlength="160" /></label>
-      <label class="form-field"><span>Current price (NGN)</span><input name="price" type="number" min="1" step="1" required /></label>
+      <label class="form-field"><span id="externalListingPriceCurrencyLabel">Current price (NGN)</span><input name="price" type="number" min="1" step="1" required /></label>
       <label class="form-field"><span>Size or key details</span><input name="size" maxlength="100" /></label>
       <label class="form-field"><span>Source name</span><input name="sourceName" required maxlength="120" /></label>
       <label class="form-field"><span>Source URL (HTTPS)</span><input name="sourceUrl" type="url" required placeholder="https://…" /></label>
@@ -833,7 +1077,12 @@ async function openCleaningRequests() {
     const result = await apiRequest("/cleaning-requests");
     const content = result.requests.length ? result.requests.map(request => {
       const isProvider = Number(request.provider_id) === Number(currentUser?.id);
-      return `<div class="admin-row"><div class="admin-row-main"><strong>${escapeHtml(request.service_title)} · ${escapeHtml(request.status)}</strong><small>${isProvider ? `From ${escapeHtml(request.requester_name)}` : "Your request"} · ${escapeHtml(request.location)}${request.requested_date ? ` · ${escapeHtml(request.requested_date)}` : ""}<br />${escapeHtml(request.details)}</small></div>${isProvider && request.status === "requested" ? `<div class="admin-row-actions"><button class="mini-button approve" data-action="cleaning-request-status" data-status="acknowledged" data-id="${request.id}">Acknowledge</button><button class="mini-button" data-action="cleaning-request-status" data-status="declined" data-id="${request.id}">Decline</button></div>` : ""}</div>`;
+      const actions = isProvider && request.status === "requested"
+        ? `<button class="mini-button approve" data-action="cleaning-request-status" data-status="acknowledged" data-id="${request.id}">Acknowledge</button><button class="mini-button" data-action="cleaning-request-status" data-status="declined" data-id="${request.id}">Decline</button>`
+        : !isProvider && request.status === "acknowledged"
+          ? `<button class="mini-button approve" data-action="cleaning-request-status" data-status="completed" data-id="${request.id}">Confirm service completed</button>`
+          : "";
+      return `<div class="admin-row"><div class="admin-row-main"><strong>${escapeHtml(request.service_title)} · ${escapeHtml(request.status)}</strong><small>${isProvider ? `From ${escapeHtml(request.requester_name)}` : "Your request"} · ${escapeHtml(request.location)}${request.requested_date ? ` · ${escapeHtml(request.requested_date)}` : ""}<br />${escapeHtml(request.details)}</small></div>${actions ? `<div class="admin-row-actions">${actions}</div>` : ""}</div>`;
     }).join("") : '<div class="admin-empty">No cleaning service requests are associated with your account.</div>';
     if (dialog.open) openDialog(`<div class="dialog-shell">${dialogHeader("CLEANING SERVICES", "Service requests")}
       <div class="dialog-note">Acknowledging a request does not reserve a time or process payment. The customer and provider must confirm service details directly.</div>
@@ -938,6 +1187,19 @@ async function handleSubmit(event) {
         })
       });
       window.location.assign(result.checkoutUrl);
+    } else if (form.id === "promotionalCampaignForm") {
+      const result = await apiRequest("/monetization/campaigns", {
+        method: "POST",
+        body: JSON.stringify({
+          title: values.title.trim(),
+          description: values.description.trim(),
+          imageUrl: values.imageUrl.trim(),
+          destinationUrl: values.destinationUrl.trim(),
+          placement: values.placement
+        })
+      });
+      dialog.close();
+      showToast(result.message);
     } else if (form.id === "monetizationConfigForm") {
       const planUpdates = {};
       for (const plan of adminDashboard.monetization.plans.filter(item => item.key !== "free")) {
@@ -966,6 +1228,7 @@ async function handleSubmit(event) {
           transactionType: values.transactionType,
           principalAmount: Number(values.principalAmount),
           opportunityId: values.opportunityId ? Number(values.opportunityId) : undefined,
+          serviceRequestId: values.serviceRequestId ? Number(values.serviceRequestId) : undefined,
           description: values.description.trim()
         })
       });
@@ -1010,6 +1273,7 @@ async function handleSubmit(event) {
           type: values.type,
           propertyType: values.propertyType,
           location: values.location.trim(),
+          countryCode: values.countryCode,
           price: Number(values.price) || 0,
           description: values.description.trim(),
           image: values.image.trim(),
@@ -1057,6 +1321,14 @@ async function handleSubmit(event) {
       });
       dialog.close();
       showToast(result.message || "Report submitted.");
+    } else if (form.id === "reportReviewForm") {
+      const status = values.status;
+      const result = await apiRequest(`/admin/reports/${encodeURIComponent(values.reportId)}/review`, {
+        method: "POST",
+        body: JSON.stringify({ status, notes: values.notes.trim() })
+      });
+      await refreshAdmin("reports");
+      showToast(result.message);
     } else if (form.id === "investmentOrderForm") {
       if (!requireLogin("Log in to submit an investment order request.")) return;
       const result = await apiRequest(`/investment-opportunities/${encodeURIComponent(values.opportunityId)}/orders`, {
@@ -1099,8 +1371,8 @@ async function handleSubmit(event) {
           type: values.type,
           propertyType: values.propertyType.trim(),
           location: values.location.trim(),
+          countryCode: values.countryCode,
           price: Number(values.price),
-          currency: "NGN",
           size: values.size.trim(),
           sourceName: values.sourceName.trim(),
           sourceUrl: values.sourceUrl.trim(),
@@ -1186,13 +1458,33 @@ function openReport(listing = null) {
     <div class="dialog-note">Reports are sent to the moderation team for review.</div><form class="dialog-form" id="reportForm"><input type="hidden" name="listingId" value="${escapeHtml(listing?.id || "general")}" /><input type="hidden" name="listingTitle" value="${escapeHtml(listing?.title || "General concern")}" /><label class="form-field full"><span>What is the concern?</span><select name="reason" required><option value="">Choose one</option><option>Inaccurate information</option><option>Possible scam or impersonation</option><option>Inappropriate content</option><option>Other concern</option></select></label><label class="form-field full"><span>Your email (optional)</span><input name="email" type="email" placeholder="you@example.com" value="${escapeHtml(currentUser?.email || "")}" /></label><button class="button button-dark dialog-submit" type="submit">Submit report</button></form></div>`);
 }
 
+function openReportReview(reportId, status) {
+  const resolving = status === "resolved";
+  openDialog(`<div class="dialog-shell">${dialogHeader("REPORT MODERATION", resolving ? "Resolve report" : "Review report")}
+    <div class="dialog-note">${resolving ? "Record how this report was resolved. Resolution notes are required for the audit trail." : "Record optional review notes before moving this report into the resolution queue."}</div>
+    <form class="dialog-form" id="reportReviewForm">
+      <input type="hidden" name="reportId" value="${escapeHtml(reportId)}" />
+      <input type="hidden" name="status" value="${status}" />
+      <label class="form-field full"><span>${resolving ? "Resolution notes" : "Review notes (optional)"}</span><textarea name="notes" maxlength="2000" ${resolving ? "required" : ""}></textarea></label>
+      <button class="button button-dark dialog-submit" type="submit">${resolving ? "Resolve report" : "Mark reviewed"}</button>
+    </form>
+  </div>`);
+}
+
 document.addEventListener("submit", event => { void handleSubmit(event); });
 document.addEventListener("change", event => {
   const target = event.target;
   if (target.closest("#monetizationChargeForm") && target.name === "type") {
     const investment = target.value === "investment_admin_fee";
-    $("#monetizationChargeForm .commission-only").hidden = investment;
+    const service = target.value === "service_booking_commission";
+    $("#monetizationChargeForm .commission-only").hidden = investment || service;
     $("#monetizationChargeForm .investment-only").hidden = !investment;
+    $("#monetizationChargeForm .service-booking-only").hidden = !service;
+    return;
+  }
+  if (target.closest("#monetizationChargeForm") && target.name === "serviceRequestId") {
+    const providerId = target.selectedOptions[0]?.dataset.owner;
+    if (providerId) $("#monetizationChargeForm [name=\"userId\"]").value = providerId;
     return;
   }
   if (!target.closest("#featuredAdForm") || !["advertisementType", "durationDays"].includes(target.name)) return;
@@ -1240,6 +1532,7 @@ document.addEventListener("click", async event => {
   }
   if (action === "subscribe-plan") openSubscribeCheckout(target.dataset.plan);
   if (action === "billing") await openBilling();
+  if (action === "campaign-create") openCampaignSubmission();
   if (action === "plans") {
     dialog.close();
     $("#plans").scrollIntoView({ behavior: "smooth" });
@@ -1279,6 +1572,29 @@ document.addEventListener("click", async event => {
     } catch (error) {
       console.error("Could not cancel advertisement campaign.", error);
       showToast(`Could not cancel advertisement. ${error.message}`);
+    }
+  }
+  if (action === "review-campaign") {
+    try {
+      const result = await apiRequest(`/admin/monetization/campaigns/${encodeURIComponent(id)}/review`, {
+        method: "POST",
+        body: JSON.stringify({ decision: target.dataset.decision })
+      });
+      showToast(result.message);
+      await refreshAdmin("billing-ads");
+    } catch (error) {
+      console.error("Could not review promotional campaign.", error);
+      showToast(`Could not review campaign. ${error.message}`);
+    }
+  }
+  if (action === "cancel-campaign") {
+    try {
+      const result = await apiRequest(`/admin/monetization/campaigns/${encodeURIComponent(id)}/cancel`, { method: "POST" });
+      showToast(result.message);
+      await refreshAdmin("billing-ads");
+    } catch (error) {
+      console.error("Could not cancel promotional campaign.", error);
+      showToast(`Could not cancel campaign. ${error.message}`);
     }
   }
   if (action === "account") openAccount();
@@ -1429,9 +1745,11 @@ document.addEventListener("click", async event => {
       }
     }
   }
-  if (action === "clear-search") { $("#locationSearch").value = ""; $("#propertyType").value = ""; $("#priceMax").value = ""; renderListings(); }
+  if (action === "clear-search") { $("#locationSearch").value = ""; $("#countryFilter").value = ""; $("#propertyType").value = ""; $("#priceMax").value = ""; renderListings(); }
   if (action === "report") openReport();
   if (action === "report-listing") openReport(listings.find(item => item.id === id));
+  if (action === "review-report") openReportReview(id, "reviewed");
+  if (action === "resolve-report") openReportReview(id, "resolved");
   if (action === "admin") await openAdmin();
   if (action === "admin-tab") await openAdmin(target.dataset.tab);
   if (action === "saved-listings") {
@@ -1491,17 +1809,34 @@ document.addEventListener("click", async event => {
 
 $("#searchForm").addEventListener("submit", event => { event.preventDefault(); renderListings(); $("#properties").scrollIntoView({ behavior: "smooth" }); });
 $("#propertyType").addEventListener("change", renderListings);
+$("#countryFilter").addEventListener("change", renderListings);
 $("#priceMax").addEventListener("change", renderListings);
 $("#sortListings").addEventListener("change", renderListings);
+$("#displayCurrency").addEventListener("change", () => {
+  displayCurrency = $("#displayCurrency").value;
+  try { localStorage.setItem(STORAGE.displayCurrency, displayCurrency); } catch (error) {
+    console.warn("Could not save the preferred display currency.", error);
+  }
+  updatePriceOptions();
+  updateCurrencyStatus();
+  renderListings();
+  void refreshExchangeRates();
+});
+document.addEventListener("change", event => {
+  if (event.target.id === "listingCountryCode") updateListingCurrencyLabel("listingCountryCode", "listingPriceCurrencyLabel");
+  if (event.target.id === "externalListingCountryCode") updateListingCurrencyLabel("externalListingCountryCode", "externalListingPriceCurrencyLabel");
+});
 document.querySelectorAll(".search-tab").forEach(tab => tab.addEventListener("click", () => selectCategory(tab.dataset.category)));
 dialog.addEventListener("click", event => { if (event.target === dialog) dialog.close(); });
 document.addEventListener("keydown", event => {
   if ((event.key === "Enter" || event.key === " ") && event.target.matches(".listing-card")) { event.preventDefault(); openListingDetail(event.target.dataset.id); }
 });
 $("#year").textContent = new Date().getFullYear();
+initializeCurrencyControls();
 updateAccountButton();
 renderListings();
 void loadPlanCatalog();
+void loadAdvertising();
 void (async () => {
   if (authToken) {
     try {

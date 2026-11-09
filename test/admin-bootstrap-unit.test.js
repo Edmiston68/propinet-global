@@ -1,0 +1,158 @@
+const assert = require('node:assert/strict');
+const bcrypt = require('bcryptjs');
+const { test } = require('node:test');
+const { initializeAdminUser } = require('../src/admin-bootstrap');
+
+const DEFAULT_ADMIN_EMAIL = 'admin@propinet.global';
+const DEFAULT_ADMIN_PASSWORD = 'Admin@1234';
+
+const createDatabase = (users = []) => {
+  let nextId = users.reduce((maximum, user) => Math.max(maximum, user.id), 0) + 1;
+  const statements = [];
+  const database = {
+    users,
+    writes: 0,
+    prepare(sql) {
+      const statement = sql.replace(/\s+/g, ' ').trim();
+      statements.push(statement);
+      return {
+        get(...parameters) {
+          if (statement.startsWith('SELECT id, password_hash, is_admin FROM users WHERE email = ?')) {
+            return users.find(user => user.email === parameters[0]);
+          }
+          if (statement.startsWith('SELECT id, password_hash FROM users WHERE email = ? AND is_admin = 1')) {
+            return users.find(user => user.email === parameters[0] && Number(user.is_admin) === 1);
+          }
+          throw new Error(`Unexpected query: ${statement}`);
+        },
+        run(...parameters) {
+          database.writes += 1;
+          if (statement.startsWith('UPDATE users SET is_admin = 1, password_hash = ?')) {
+            const user = users.find(({ id }) => id === parameters[1]);
+            Object.assign(user, { is_admin: 1, password_hash: parameters[0] });
+            return { changes: 1 };
+          }
+          if (statement.startsWith('INSERT INTO users')) {
+            const [name, email, password_hash, role] = parameters;
+            users.push({ id: nextId++, name, email, password_hash, role, is_admin: 1 });
+            return { changes: 1 };
+          }
+          if (statement.startsWith('UPDATE users SET is_admin = 0, password_hash = ?')) {
+            const user = users.find(({ id }) => id === parameters[1]);
+            Object.assign(user, { is_admin: 0, password_hash: parameters[0] });
+            return { changes: 1 };
+          }
+          throw new Error(`Unexpected update: ${statement}`);
+        }
+      };
+    },
+    transaction(callback) {
+      return (...args) => callback(...args);
+    }
+  };
+  return database;
+};
+
+const initialize = (database, { email, password = 'secure-admin-password', production = true } = {}) => (
+  initializeAdminUser(database, { email, password, production })
+);
+
+test('ordinary account matching ADMIN_EMAIL is never promoted', () => {
+  for (const production of [true, false]) {
+    const ordinaryAccount = {
+      id: 1,
+      email: 'admin@propinet.test',
+      password_hash: bcrypt.hashSync('user-password', 4),
+      is_admin: 0
+    };
+    const database = createDatabase([ordinaryAccount]);
+
+    assert.throws(
+      () => initialize(database, { email: ordinaryAccount.email, production }),
+      /Refusing to grant administrator privileges/
+    );
+    assert.equal(ordinaryAccount.is_admin, 0);
+    assert.equal(database.writes, 0);
+  }
+});
+
+test('existing legitimate administrator remains administrator with the same credentials', () => {
+  const passwordHash = bcrypt.hashSync('existing-admin-password', 4);
+  const existingAdmin = {
+    id: 1,
+    email: 'admin@propinet.test',
+    password_hash: passwordHash,
+    is_admin: 1
+  };
+  const database = createDatabase([existingAdmin]);
+
+  initialize(database, { email: existingAdmin.email });
+
+  assert.equal(existingAdmin.is_admin, 1);
+  assert.equal(existingAdmin.password_hash, passwordHash);
+  assert.equal(database.users.length, 1);
+});
+
+test('production replaces the default administrator without retaining default credentials', () => {
+  const defaultAdmin = {
+    id: 1,
+    email: DEFAULT_ADMIN_EMAIL,
+    password_hash: bcrypt.hashSync(DEFAULT_ADMIN_PASSWORD, 4),
+    is_admin: 1
+  };
+  const database = createDatabase([defaultAdmin]);
+
+  initialize(database, {
+    email: 'secure-admin@propinet.test',
+    password: 'secure-production-password'
+  });
+
+  const replacementAdmin = database.users.find(user => user.email === 'secure-admin@propinet.test');
+  assert.equal(replacementAdmin.is_admin, 1);
+  assert.equal(bcrypt.compareSync('secure-production-password', replacementAdmin.password_hash), true);
+  assert.equal(defaultAdmin.is_admin, 0);
+  assert.equal(bcrypt.compareSync(DEFAULT_ADMIN_PASSWORD, defaultAdmin.password_hash), false);
+});
+
+test('production rotates the reused default administrator password without demoting the admin', () => {
+  const defaultAdmin = {
+    id: 1,
+    email: DEFAULT_ADMIN_EMAIL,
+    password_hash: bcrypt.hashSync(DEFAULT_ADMIN_PASSWORD, 4),
+    is_admin: 1
+  };
+  const database = createDatabase([defaultAdmin]);
+
+  initialize(database, {
+    email: DEFAULT_ADMIN_EMAIL,
+    password: 'secure-production-password'
+  });
+
+  assert.equal(defaultAdmin.is_admin, 1);
+  assert.equal(bcrypt.compareSync(DEFAULT_ADMIN_PASSWORD, defaultAdmin.password_hash), false);
+  assert.equal(bcrypt.compareSync('secure-production-password', defaultAdmin.password_hash), true);
+  assert.equal(database.users.length, 1);
+});
+
+test('replacing the default admin preserves other legitimate administrators', () => {
+  const defaultAdmin = {
+    id: 1,
+    email: DEFAULT_ADMIN_EMAIL,
+    password_hash: bcrypt.hashSync(DEFAULT_ADMIN_PASSWORD, 4),
+    is_admin: 1
+  };
+  const otherAdminPasswordHash = bcrypt.hashSync('other-admin-password', 4);
+  const otherAdmin = {
+    id: 2,
+    email: 'other-admin@propinet.test',
+    password_hash: otherAdminPasswordHash,
+    is_admin: 1
+  };
+  const database = createDatabase([defaultAdmin, otherAdmin]);
+
+  initialize(database, { email: 'secure-admin@propinet.test' });
+
+  assert.equal(defaultAdmin.is_admin, 0);
+  assert.equal(otherAdmin.is_admin, 1);
+  assert.equal(otherAdmin.password_hash, otherAdminPasswordHash);
+});

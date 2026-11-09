@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  configuration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate workflow and runtime configuration
+        run: |
+          ruby <<'RUBY'
+          require 'json'
+          require 'yaml'
+
+          workflow = YAML.safe_load_file('.github/workflows/ci.yml')
+          versions = workflow.fetch('jobs').fetch('test').fetch('strategy').fetch('matrix').fetch('node')
+          package = JSON.parse(File.read('package.json'))
+          lock = JSON.parse(File.read('package-lock.json')).fetch('packages').fetch('')
+          abort 'CI Node versions and package engine do not match' unless package.fetch('engines').fetch('node') == versions.map { |v| "^#{v}" }.join(' || ')
+          abort 'Package and lockfile engines do not match' unless package.fetch('engines') == lock.fetch('engines')
+          abort 'Package and lockfile dependencies do not match' unless package.fetch('dependencies') == lock.fetch('dependencies')
+          RUBY
+          python3 <<'PY'
+          import json
+          import re
+          import tomllib
+
+          with open('package.json', encoding='utf-8') as file:
+              engine = json.load(file)['engines']['node']
+          versions = re.findall(r'\^(\d+\.\d+\.\d+)', engine)
+          if len(versions) != 2:
+              raise SystemExit('Expected two supported Node versions in package engines')
+          with open('netlify.toml', 'rb') as file:
+              netlify_version = tomllib.load(file)['build']['environment']['NODE_VERSION']
+          with open('Dockerfile', encoding='utf-8') as file:
+              docker_versions = re.findall(r'^FROM node:([^-\s]+)-bookworm-slim(?:\s+AS\s+\S+)?\s*$', file.read(), re.MULTILINE | re.IGNORECASE)
+          if netlify_version != versions[-1] or docker_versions != [netlify_version, netlify_version]:
+              raise SystemExit('Docker, Netlify, and package runtime versions do not match')
+          PY
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22.23.2', '24.22.2']
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: propinet_test_ci
+          POSTGRES_USER: propinet_ci
+          POSTGRES_PASSWORD: ci-only-postgres-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U propinet_ci -d propinet_test_ci"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - name: Run tests with isolated PostgreSQL 17
+        env:
+          TEST_POSTGRES_URL: postgres://propinet_ci:ci-only-postgres-password@127.0.0.1:5432/propinet_test_ci
+          TEST_POSTGRES_DATABASE: propinet_test_ci
+          REQUIRE_POSTGRES_TESTS: 'true'
+        run: |
+          unset LOCAL_POSTGRES_ENABLED LOCAL_POSTGRES_URL LOCAL_POSTGRES_DATABASE LOCAL_POSTGRES_SCHEMA
+          unset PGHOST PGHOSTADDR PGPORT PGDATABASE PGUSER PGPASSWORD PGSERVICE PGSERVICEFILE
+          npm test
+      - name: Validate Netlify frontend build
+        env:
+          NETLIFY: 'true'
+          PUBLIC_API_BASE_URL: https://api.example.invalid
+        run: npm run build
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Docker image
+        run: docker build --tag propinet-ci:local .

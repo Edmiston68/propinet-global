@@ -6,16 +6,16 @@
   "main": "server.js",
   "type": "commonjs",
   "engines": {
-    "node": ">=20"
+    "node": "^22.23.2 || ^24.22.2"
   },
   "scripts": {
-    "dev": "node server.js",
+    "dev": "PROPINET_LOCAL_DEVELOPMENT=true NODE_ENV=development HOST=127.0.0.1 node server.js",
     "start": "NODE_ENV=production node server.js",
     "build": "node scripts/build-netlify.js",
     "check:native": "node scripts/check-native-abi.js",
     "rebuild:native": "npm rebuild better-sqlite3",
     "pretest": "node scripts/check-native-abi.js",
-    "test": "node --check server.js && node --check src/db.js && node --check src/auth.js && node --check src/notifications.js && node --check src/business.js && node --check app.js && node --check scripts/build-netlify.js && node --check scripts/check-native-abi.js && node --test test/*.test.js"
+    "test": "export PROPINET_LOCAL_DEVELOPMENT=true && node --check server.js && node --check src/db.js && node --check src/runtime-environment.js && node --check src/postgres-local-db.js && node --check src/postgres-local-worker.js && node --check src/auth.js && node --check src/auth-rate-limit.js && node --check src/origins.js && node --check src/async-handler.js && node --check src/admin-bootstrap.js && node --check src/notifications.js && node --check src/business.js && node --check src/billing-period.js && node --check src/monetization.js && node --check src/payments.js && node --check app.js && node --check phone-data.js && node --check scripts/build-netlify.js && node --check scripts/check-native-abi.js && for test_file in test/*.test.js; do node \"$test_file\" || exit $?; done"
   },
   "repository": {
     "type": "git",
@@ -35,6 +35,8 @@
     "dotenv": "^16.4.5",
     "express": "^4.19.2",
     "jsonwebtoken": "^9.0.2",
-    "morgan": "^1.10.0"
+    "morgan": "^1.10.0",
+    "pg": "^8.23.1",
+    "pg-connection-string": "^2.14.1"
   }
 }

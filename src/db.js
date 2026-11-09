@@ -1,23 +1,38 @@
 const fs = require('fs');
 const path = require('path');
 const Database = require('better-sqlite3');
-
-if (process.env.NODE_ENV === 'production') {
-  const adminEmail = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
-  const adminPassword = process.env.ADMIN_PASSWORD || '';
-  if (!adminEmail || !adminPassword || adminPassword === 'Admin@1234' || adminPassword.length < 12) {
-    throw new Error('Production requires ADMIN_EMAIL and an ADMIN_PASSWORD of at least 12 characters that is not the development default.');
-  }
+const { initializeAdminUser: initializeAdminAccount } = require('./admin-bootstrap');
+const migrateSqliteSchema = require('./sqlite-migrations');
+const { migratePostgresAuthTokenVersion } = require('./auth-token-version-migration');
+const { validateAdminBootstrapEnvironment } = require('./runtime-environment');
+const createLocalPostgresDatabase = require('./postgres-local-db');
+const localPostgresEnabled = process.env.LOCAL_POSTGRES_ENABLED || '';
+if (localPostgresEnabled && !['true', 'false'].includes(localPostgresEnabled)) {
+  throw new Error('LOCAL_POSTGRES_ENABLED must be set to true or false.');
 }
+const localPostgresRequested = process.env.LOCAL_POSTGRES_ENABLED === 'true'
+  || Boolean(
+    process.env.LOCAL_POSTGRES_URL
+    || process.env.LOCAL_POSTGRES_DATABASE
+    || process.env.LOCAL_POSTGRES_SCHEMA
+  );
+const useLocalPostgres = Boolean(process.env.LOCAL_POSTGRES_URL);
+const localPostgresConfiguration = localPostgresRequested
+  ? createLocalPostgresDatabase.validateLocalConnection(process.env.LOCAL_POSTGRES_URL)
+  : null;
+const productionEnvironment = validateAdminBootstrapEnvironment(process.env);
 
-const dbPath = process.env.DATABASE_PATH || path.join(__dirname, '..', 'data', 'propinet.db');
-fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+const dbPath = useLocalPostgres
+  ? ':memory:'
+  : process.env.DATABASE_PATH || path.join(__dirname, '..', 'data', 'propinet.db');
+if (!useLocalPostgres) fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 const db = new Database(dbPath);
 
-db.pragma('journal_mode = WAL');
+if (!useLocalPostgres) db.pragma('journal_mode = WAL');
 db.pragma('foreign_keys = ON');
 
-db.exec(`
+db.transaction(() => {
+  db.exec(`
   CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
@@ -25,6 +40,7 @@ db.exec(`
     password_hash TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT 'buyer',
     is_admin INTEGER NOT NULL DEFAULT 0,
+    auth_token_version INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
   );
@@ -35,6 +51,7 @@ db.exec(`
     type TEXT NOT NULL,
     property_type TEXT,
     location TEXT NOT NULL,
+    country_code TEXT,
     price INTEGER DEFAULT 0,
     currency TEXT DEFAULT 'NGN',
     description TEXT NOT NULL,
@@ -73,9 +90,23 @@ db.exec(`
     listing_title TEXT,
     reason TEXT NOT NULL,
     email TEXT,
+    status TEXT NOT NULL DEFAULT 'new',
+    reviewed_by INTEGER,
+    reviewed_at TEXT,
+    review_notes TEXT NOT NULL DEFAULT '',
+    resolved_at TEXT,
+    resolution_notes TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (reviewed_by) REFERENCES users(id) ON DELETE SET NULL,
     FOREIGN KEY (listing_id) REFERENCES listings(id) ON DELETE SET NULL
   );
+  CREATE TABLE IF NOT EXISTS auth_rate_limits (
+    bucket_key TEXT PRIMARY KEY,
+    attempts INTEGER NOT NULL,
+    window_started_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS auth_rate_limits_window ON auth_rate_limits (window_started_at);
 
   CREATE TABLE IF NOT EXISTS saved_listings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -217,6 +248,7 @@ db.exec(`
     location TEXT NOT NULL,
     details TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'requested',
+    completed_at TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (listing_id) REFERENCES listings(id) ON DELETE CASCADE,
     FOREIGN KEY (requester_id) REFERENCES users(id) ON DELETE CASCADE
@@ -308,58 +340,48 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS ad_campaigns_listing_status
     ON ad_campaigns (listing_id, status, ends_at);
+
+  CREATE TABLE IF NOT EXISTS promotional_campaigns (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL,
+    image_url TEXT NOT NULL,
+    destination_url TEXT NOT NULL,
+    placement TEXT NOT NULL CHECK (placement IN ('home', 'properties')),
+    status TEXT NOT NULL DEFAULT 'review'
+      CHECK (status IN ('review', 'awaiting_payment', 'active', 'rejected', 'expired', 'cancelled')),
+    starts_at TEXT,
+    ends_at TEXT,
+    transaction_id INTEGER UNIQUE,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE RESTRICT,
+    FOREIGN KEY (transaction_id) REFERENCES billing_transactions(id)
+  );
+  CREATE INDEX IF NOT EXISTS promotional_campaigns_status_ends
+    ON promotional_campaigns (status, ends_at);
 `);
+  migrateSqliteSchema(db);
+})();
 
-const listingColumns = db.pragma('table_info(listings)');
-if (!listingColumns.some((column) => column.name === 'is_sample')) {
-  db.exec(`
-    ALTER TABLE listings ADD COLUMN is_sample INTEGER NOT NULL DEFAULT 0;
-    UPDATE listings SET is_sample = 1 WHERE owner_id IS NULL;
-  `);
-}
-if (!listingColumns.some((column) => column.name === 'source_name')) {
-  db.exec('ALTER TABLE listings ADD COLUMN source_name TEXT');
-}
-if (!listingColumns.some((column) => column.name === 'source_url')) {
-  db.exec('ALTER TABLE listings ADD COLUMN source_url TEXT');
-}
-if (!listingColumns.some((column) => column.name === 'is_external')) {
-  db.exec('ALTER TABLE listings ADD COLUMN is_external INTEGER NOT NULL DEFAULT 0');
-}
-
-const reportColumns = db.pragma('table_info(reports)');
-if (!reportColumns.some((column) => column.name === 'listing_title')) {
-  db.exec('ALTER TABLE reports ADD COLUMN listing_title TEXT');
-}
-
-const messageColumns = db.pragma('table_info(messages)');
-if (!messageColumns.some((column) => column.name === 'sender_id')) {
-  db.exec(`
-    ALTER TABLE messages ADD COLUMN sender_id INTEGER REFERENCES users(id) ON DELETE SET NULL;
-  `);
-}
-if (!messageColumns.some((column) => column.name === 'status')) {
-  db.exec(`
-    ALTER TABLE messages ADD COLUMN status TEXT NOT NULL DEFAULT 'new';
-  `);
-}
-
-const initializeAdminUser = () => {
-  const bcrypt = require('bcryptjs');
+const initializeAdminUser = (database = db) => {
   const email = (process.env.ADMIN_EMAIL || 'admin@propinet.global').toLowerCase();
   const password = process.env.ADMIN_PASSWORD || 'Admin@1234';
-  const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
-
-  if (!existing) {
-    db.prepare(`
-      INSERT INTO users (name, email, password_hash, role, is_admin)
-      VALUES (?, ?, ?, ?, 1)
-    `).run('System Administrator', email, bcrypt.hashSync(password, 12), 'administrator');
+  try {
+    initializeAdminAccount(database, {
+      email,
+      password,
+      production: productionEnvironment
+    });
+  } catch (error) {
+    console.error('Failed to initialize the administrator account.', error);
+    throw error;
   }
 };
 
-const seedSampleListings = () => {
-  const count = db.prepare('SELECT COUNT(*) AS total FROM listings').get().total;
+const seedSampleListings = (database = db) => {
+  const count = database.prepare('SELECT COUNT(*) AS total FROM listings').get().total;
   if (count > 0) return;
 
   const listings = [
@@ -446,11 +468,11 @@ const seedSampleListings = () => {
     }
   ];
 
-  const insert = db.prepare(`
+  const insert = database.prepare(`
     INSERT INTO listings (
       title, type, property_type, location, price, currency, description, image_url,
-      contact_name, contact_phone, beds, baths, size, is_verified, status, is_featured, is_sample
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+      contact_name, contact_phone, beds, baths, size, is_verified, status, is_featured, is_sample, country_code
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'NG')
   `);
 
   for (const listing of listings) {
@@ -475,7 +497,25 @@ const seedSampleListings = () => {
   }
 };
 
-initializeAdminUser();
-seedSampleListings();
+if (useLocalPostgres) {
+  const schemaStatements = db.prepare(`
+    SELECT sql FROM sqlite_master
+    WHERE type IN ('table', 'index') AND sql IS NOT NULL AND name NOT LIKE 'sqlite_%'
+    ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END, name
+  `).all().map(({ sql }) => sql);
+  db.close();
 
-module.exports = db;
+  const localPostgres = createLocalPostgresDatabase(
+    process.env.LOCAL_POSTGRES_URL,
+    schemaStatements,
+    localPostgresConfiguration
+  );
+  migratePostgresAuthTokenVersion(localPostgres);
+  initializeAdminUser(localPostgres);
+  seedSampleListings(localPostgres);
+  module.exports = localPostgres;
+} else {
+  initializeAdminUser();
+  seedSampleListings();
+  module.exports = db;
+}

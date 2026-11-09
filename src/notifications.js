@@ -1,3 +1,5 @@
+const { isProductionEnvironment } = require('./runtime-environment');
+
 const PLACEHOLDER_PATTERN = /^(?:replace-with|your[-_])|your[-_](?:domain|verified)|example\.com/i;
 
 const readValue = (name) => String(process.env[name] || '').trim();
@@ -33,7 +35,7 @@ const getNotificationConfig = () => {
 };
 
 const validateProductionConfig = () => {
-  if (process.env.NODE_ENV !== 'production') return;
+  if (!isProductionEnvironment(process.env)) return;
 
   const config = getNotificationConfig();
   const missing = [];
