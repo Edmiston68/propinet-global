@@ -43,16 +43,51 @@ const allDeploymentMarkers = [
   { DIGITALOCEAN_APP_PLATFORM: 'true' }
 ];
 
+test('Docker runtime source files can load authentication', t => {
+  const root = path.resolve(__dirname, '..');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'propinet-docker-sources-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(directory, 'src'));
+  const dockerfile = fs.readFileSync(path.join(root, 'Dockerfile'), 'utf8');
+  const copy = dockerfile.split('\n').find(line => line.startsWith('COPY --chown=node:node src/'));
+  assert.ok(copy, 'Dockerfile must explicitly copy runtime source files');
+  for (const source of copy.match(/src\/[\w.-]+\.js/g) || []) {
+    fs.copyFileSync(path.join(root, source), path.join(directory, source));
+  }
+  const script = `
+    const Module = require('node:module');
+    const originalLoad = Module._load;
+    Module._load = function(request, parent, isMain) {
+      if (request === './db' && parent.filename.endsWith('/src/auth.js')) return {};
+      return originalLoad.call(this, request, parent, isMain);
+    };
+    require(${JSON.stringify(path.join(directory, 'src', 'auth.js'))});
+  `;
+  const result = spawnSync(process.execPath, ['-e', script], {
+    env: {
+      NODE_PATH: path.join(root, 'node_modules'),
+      NODE_ENV: 'development',
+      PROPINET_LOCAL_DEVELOPMENT: 'true',
+      HOST: '127.0.0.1'
+    },
+    encoding: 'utf8',
+    timeout: 10000
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+});
+
 test('production startup rejects insecure security configuration before opening the database', t => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'propinet-security-startup-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const database = path.join(directory, 'db', 'test.sqlite');
   const environment = {
     NODE_ENV: 'production',
+    DATABASE_BACKEND: 'sqlite',
     DATABASE_PATH: database,
     JWT_SECRET: validJwtSecret,
     ADMIN_EMAIL: 'secure-admin@propinet.test',
-    ADMIN_PASSWORD: 'SecureAdminPassword123',
+    ADMIN_PASSWORD: 'synthetic-admin-password-for-tests',
     CORS_ORIGIN: 'https://propinet.example',
     RESEND_API_KEY: 'test-resend-key',
     EMAIL_FROM: 'notifications@propinet.test',
@@ -235,7 +270,7 @@ describe('JWT Secret Validation', () => {
     assert.throws(
       () => validateJwtSecretEnvironment({
         NODE_ENV: 'production',
-        JWT_SECRET: '                                '
+        JWT_SECRET: 'synthetic-synthetic-synthetic-synthetic'
       }),
       /explicit JWT_SECRET/
     );
@@ -245,8 +280,8 @@ describe('JWT Secret Validation', () => {
     }), validJwtSecret);
     assert.equal(validateJwtSecretEnvironment({
       NODE_ENV: 'development',
-      JWT_SECRET: 'local-development-secret'
-    }), 'local-development-secret');
+      JWT_SECRET: 'synthetic-development-jwt-secret'
+    }), 'synthetic-development-jwt-secret');
   });
 
   test('production rejects all weak JWT secrets', () => {
@@ -317,7 +352,7 @@ describe('Admin Bootstrap Validation', () => {
     const valid = {
       NODE_ENV: 'production',
       ADMIN_EMAIL: 'secure-admin@example.com',
-      ADMIN_PASSWORD: 'SecureAdminPassword123'
+      ADMIN_PASSWORD: 'synthetic-admin-password-for-tests'
     };
     for (const email of ['not-an-email', 'admin@', 'admin @example.com']) {
       assert.throws(() => validateAdminBootstrapEnvironment({ ...valid, ADMIN_EMAIL: email }), /ADMIN_EMAIL/);
@@ -378,7 +413,7 @@ describe('Admin Bootstrap Validation', () => {
     const result = validateAdminBootstrapEnvironment({
       NODE_ENV: 'production',
       ADMIN_EMAIL: 'secure-admin@example.com',
-      ADMIN_PASSWORD: 'SecureAdminPassword123'
+      ADMIN_PASSWORD: 'synthetic-admin-password-for-tests'
     });
     assert.equal(result, true);
   });

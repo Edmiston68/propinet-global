@@ -109,3 +109,43 @@ test('Stripe international checkout requires credentials, a signed webhook, and 
   });
   assert.throws(() => verifyWebhook('stripe', rawBody, `t=${timestamp},v1=invalid`), /signature verification failed/);
 });
+
+test('Stripe signatures enforce the five-minute timestamp tolerance', t => {
+  preserveEnvironment(t);
+  const secret = 'stripe-timestamp-test-secret';
+  process.env.STRIPE_WEBHOOK_SECRET = secret;
+  const now = 1700000000;
+  t.mock.method(Date, 'now', () => now * 1000);
+  const rawBody = Buffer.from(JSON.stringify({
+    type: 'checkout.session.completed',
+    data: {
+      object: {
+        id: 'cs_test_timestamp',
+        client_reference_id: 'PG-test-timestamp',
+        amount_total: 2500,
+        currency: 'usd',
+        payment_status: 'paid'
+      }
+    }
+  }));
+  const signature = timestamp => {
+    const digest = crypto.createHmac('sha256', secret)
+      .update(`${timestamp}.${rawBody.toString('utf8')}`)
+      .digest('hex');
+    return `t=${timestamp},v1=${digest}`;
+  };
+
+  for (const timestamp of [now - 300, now, now + 300]) {
+    assert.equal(verifyWebhook('stripe', rawBody, signature(timestamp)).successful, true);
+  }
+  for (const timestamp of [now - 301, now + 301]) {
+    assert.throws(
+      () => verifyWebhook('stripe', rawBody, signature(timestamp)),
+      /signature verification failed/
+    );
+  }
+  assert.throws(
+    () => verifyWebhook('stripe', rawBody, `t=${now},v1=${'0'.repeat(64)}`),
+    /signature verification failed/
+  );
+});

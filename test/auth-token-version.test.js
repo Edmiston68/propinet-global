@@ -113,7 +113,8 @@ test('JWT version compatibility accepts legacy version zero and isolates invalid
     };
     const auth = require(authPath);
     Module._load = originalLoad;
-    const check = token => {
+    (async () => {
+    const check = async token => {
       const req = { headers: { authorization: 'Bearer ' + token } };
       const res = {
         statusCode: 200,
@@ -121,7 +122,7 @@ test('JWT version compatibility accepts legacy version zero and isolates invalid
         json() {}
       };
       let proceeded = false;
-      auth.requireAuth(req, res, () => { proceeded = true; });
+      await auth.requireAuth(req, res, () => { proceeded = true; });
       return { status: res.statusCode, proceeded };
     };
     const secret = process.env.JWT_SECRET;
@@ -135,13 +136,13 @@ test('JWT version compatibility accepts legacy version zero and isolates invalid
       secret,
       { expiresIn: '1h' }
     );
-    const legacyResult = check(legacyToken);
-    const mismatchedResult = check(mismatchedToken);
+    const legacyResult = await check(legacyToken);
+    const mismatchedResult = await check(mismatchedToken);
     first.auth_token_version = 1;
-    const invalidatedResult = check(firstToken);
-    const unrelatedResult = check(secondToken);
+    const invalidatedResult = await check(firstToken);
+    const unrelatedResult = await check(secondToken);
     const currentToken = auth.signToken(first);
-    const currentResult = check(currentToken);
+    const currentResult = await check(currentToken);
     process.stdout.write(JSON.stringify({
       issuedVersion: jwt.decode(firstToken).authTokenVersion,
       legacyClaimMissing: jwt.decode(legacyToken).authTokenVersion === undefined,
@@ -153,6 +154,10 @@ test('JWT version compatibility accepts legacy version zero and isolates invalid
       currentVersion: jwt.decode(currentToken).authTokenVersion,
       currentStatus: currentResult.status
     }));
+  })().catch(error => {
+    process.stderr.write(error.stack || String(error));
+    process.exitCode = 1;
+  });
   `;
   const result = spawnSync(process.execPath, ['-e', script], {
     cwd: process.cwd(),

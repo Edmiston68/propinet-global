@@ -6,6 +6,17 @@ const STORAGE = {
 };
 const configuredApiBase = window.PROPINET_API_BASE_URL?.replace(/\/+$/, "");
 const API_BASE = `${configuredApiBase || ""}/api`;
+let resetToken = "";
+let launchFeatures = {
+  authentication: false,
+  marketplace: false,
+  enquiries: false
+};
+if (window.location.hash.startsWith("#reset=")) {
+  const fragment = window.location.hash.slice(7);
+  resetToken = /^[a-f0-9]{64}$/.test(fragment) ? fragment : "";
+  window.history.replaceState(null, "", window.location.pathname + window.location.search);
+}
 
 const photo = (id, width = 900) => `https://images.unsplash.com/${id}?auto=format&fit=crop&w=${width}&q=80`;
 const initialListings = [
@@ -28,9 +39,9 @@ const categoryConfig = {
   buy: { types: ["sale"], title: "Places worth a closer look", subtitle: "A few thoughtful finds, selected for you." },
   rent: { types: ["rent"], title: "A good place to come home to", subtitle: "Find a rental that fits the way you live." },
   lease: { types: ["lease"], title: "Lease space for your next move", subtitle: "Longer-term options for people and businesses." },
-  develop: { types: ["development"], title: "The right people to build with", subtitle: "Meet architects, engineers and construction teams." },
+  develop: { types: ["development", "builders", "engineer"], title: "The right people to build with", subtitle: "Meet architects, engineers and construction teams." },
   cleaning: { types: ["cleaning"], title: "Cleaning services near you", subtitle: "Compare local cleaning providers and send a service request." },
-  marketplace: { types: ["vehicle", "machinery", "mechanic"], title: "Keep your plans moving", subtitle: "Connect vehicle and machinery owners with mechanics and technicians." }
+  marketplace: { types: ["vehicle", "machinery", "mechanic", "technician"], title: "Keep your plans moving", subtitle: "Connect vehicle and machinery owners with mechanics and technicians." }
 };
 
 const readStore = (key, fallback) => {
@@ -69,6 +80,7 @@ let currentUser = (() => {
 })();
 let activeCategory = "buy";
 const CURRENCY_DATA = window.PROPINET_CURRENCY_DATA;
+const PHONE_DATA = window.PROPINET_CONTACT_DATA;
 const supportedCurrencies = [...new Set(Object.values(CURRENCY_DATA.countries).map(country => country.currency))].sort();
 const PRICE_LIMITS = {
   NGN: [25000000, 50000000, 100000000, 250000000, 500000000],
@@ -134,9 +146,12 @@ const typeLabel = type => ({
   rent: "For rent",
   lease: "For lease",
   development: "Builders & developers",
+  builders: "Builders & developers",
+  engineer: "Engineer / architect",
   vehicle: "Vehicle owner",
   machinery: "Machinery owner",
   mechanic: "Mechanic / technician",
+  technician: "Mechanic / technician",
   cleaning: "Cleaning service"
 })[type] || type;
 const propertyDetails = listing => [listing.beds ? `${listing.beds} beds` : "", listing.baths ? `${listing.baths} baths` : "", listing.size || ""].filter(Boolean);
@@ -152,7 +167,27 @@ const apiListing = listing => ({
   price: Number(listing.price) || 0
 });
 
+const featureForApiPath = path => {
+  if (path.startsWith("/auth/")) return "authentication";
+  if (
+    path.startsWith("/listings")
+    || path.startsWith("/saved-listings")
+    || path.startsWith("/reports")
+    || path.startsWith("/admin/listings")
+    || path.startsWith("/admin/reports")
+    || path.startsWith("/admin/external-property-listings")
+  ) {
+    return "marketplace";
+  }
+  if (path.startsWith("/messages")) return "enquiries";
+  return null;
+};
+
 async function apiRequest(path, options = {}) {
+  const feature = featureForApiPath(path);
+  if (feature && !launchFeatures[feature]) {
+    throw new Error(`${feature[0].toUpperCase()}${feature.slice(1)} is temporarily unavailable during production verification.`);
+  }
   const headers = new Headers(options.headers || {});
   if (options.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
   if (authToken) headers.set("Authorization", `Bearer ${authToken}`);
@@ -163,7 +198,8 @@ async function apiRequest(path, options = {}) {
   } catch (error) {
     if (response.ok) throw new Error("The server returned an invalid response.");
   }
-  if (response.status === 401 && !path.includes("/auth/login")) clearSession();
+  if (response.status === 401 && !path.includes("/auth/login")
+    && !(path === "/auth/password" && payload.message === "Current password is incorrect.")) clearSession();
   if (!response.ok) throw new Error(payload.message || `Request failed (${response.status}).`);
   return payload;
 }
@@ -638,7 +674,7 @@ function openAccount() {
   if (currentUser) {
     openDialog(`<div class="dialog-shell">${dialogHeader("YOUR PROPINET ACCOUNT", "Your profile")}
       <div class="dialog-note">Signed in as <strong>${escapeHtml(currentUser.name)}</strong> · ${escapeHtml(currentUser.email)}</div>
-    <div class="admin-row-actions"><button class="button button-outline" data-action="billing">Subscriptions &amp; receipts</button><button class="button button-outline" data-action="saved-listings">Saved listings</button><button class="button button-outline" data-action="enquiries">My enquiries</button><button class="button button-outline" data-action="investment-orders">Investment orders</button><button class="button button-outline" data-action="cleaning-requests">Cleaning service requests</button><button class="button button-dark" data-action="logout">Log out</button></div></div>`);
+    <div class="admin-row-actions"><button class="button button-outline" data-action="billing">Subscriptions &amp; receipts</button><button class="button button-outline" data-action="saved-listings">Saved listings</button><button class="button button-outline" data-action="enquiries">My enquiries</button><button class="button button-outline" data-action="investment-orders">Investment orders</button><button class="button button-outline" data-action="cleaning-requests">Cleaning service requests</button><button class="button button-outline" data-action="change-password">Change password</button><button class="button button-dark" data-action="logout">Log out</button></div></div>`);
     return;
   }
   openDialog(`<div class="dialog-shell">${dialogHeader("YOUR NEXT STEP STARTS HERE", "Join the network")}
@@ -649,17 +685,38 @@ function openAccount() {
     <div class="account-switch"><button class="text-link" data-action="login">Already have a profile? Log in</button></div></div>`);
 }
 
+function openChangePassword() {
+  if (!requireLogin()) return;
+  openDialog(`<div class="dialog-shell">${dialogHeader("ACCOUNT SECURITY", "Change password")}
+    <div class="dialog-note">Your new password must be at least 8 characters and at most 1024 UTF-8 bytes. Changing it signs you out on all devices.</div>
+    <form class="dialog-form" id="changePasswordForm"><label class="form-field full"><span>Current password</span><input name="currentPassword" type="password" autocomplete="current-password" required /></label><label class="form-field full"><span>New password</span><input name="newPassword" type="password" autocomplete="new-password" minlength="8" required /></label><label class="form-field full"><span>Confirm new password</span><input name="confirmPassword" type="password" autocomplete="new-password" minlength="8" required /></label><button class="button button-dark dialog-submit" type="submit">Change password</button></form></div>`);
+}
+
 function openLogin() {
   openDialog(`<div class="dialog-shell">${dialogHeader("WELCOME BACK", "Log in to PROPINET")}
     <div class="dialog-note">Sign in with the email and password registered to your account.</div>
     <form class="dialog-form" id="loginForm"><label class="form-field full"><span>Email address</span><input name="email" type="email" autocomplete="email" placeholder="you@example.com" required /></label><label class="form-field full"><span>Password</span><input name="password" type="password" autocomplete="current-password" required /></label><button class="button button-dark dialog-submit" type="submit">Continue <span aria-hidden="true">↗</span></button></form>
+    <button class="text-link" data-action="forgot-password">Forgot password?</button>
     <button class="text-link" data-action="account">New here? Create an account</button></div>`);
+}
+
+function openForgotPassword() {
+  openDialog(`<div class="dialog-shell">${dialogHeader("ACCOUNT SECURITY", "Reset password")}
+    <div class="dialog-note">Enter your account email. If an account exists, reset instructions may be sent.</div>
+    <form class="dialog-form" id="requestPasswordResetForm"><label class="form-field full"><span>Email address</span><input name="email" type="email" autocomplete="email" required /></label><button class="button button-dark dialog-submit" type="submit">Request reset</button></form>
+    <button class="text-link" data-action="login">Back to login</button></div>`);
+}
+
+function openResetPassword() {
+  openDialog(`<div class="dialog-shell">${dialogHeader("ACCOUNT SECURITY", "Choose a new password")}
+    <div class="dialog-note">Choose a password of at least 8 characters and at most 1024 UTF-8 bytes. Resetting it signs you out on all devices.</div>
+    <form class="dialog-form" id="resetPasswordForm"><label class="form-field full"><span>New password</span><input name="newPassword" type="password" autocomplete="new-password" minlength="8" required /></label><label class="form-field full"><span>Confirm new password</span><input name="confirmPassword" type="password" autocomplete="new-password" minlength="8" required /></label><button class="button button-dark dialog-submit" type="submit">Reset password</button></form></div>`);
 }
 
 function openAdminLogin() {
   openDialog(`<div class="dialog-shell">${dialogHeader("AUTHORIZED ACCESS", "Administrator log in")}
     <div class="dialog-note">Use your administrator account credentials to review listings and reports.</div>
-    <form class="dialog-form" id="adminLoginForm"><label class="form-field full"><span>Email address</span><input name="email" type="email" autocomplete="username" required /></label><label class="form-field full"><span>Password</span><input name="password" type="password" autocomplete="current-password" required /></label><button class="button button-dark dialog-submit" type="submit">Log in securely</button></form></div>`);
+    <form class="dialog-form" id="adminLoginForm"><label class="form-field full"><span>Email address</span><input name="email" type="email" autocomplete="username" required /></label><label class="form-field full"><span>Password</span><input name="password" type="password" autocomplete="current-password" required /></label><button class="button button-dark dialog-submit" type="submit">Log in securely</button></form><button class="text-link" data-action="forgot-password">Forgot password?</button></div>`);
 }
 
 function openListingForm(type = "sale") {
@@ -1248,6 +1305,29 @@ async function handleSubmit(event) {
       dialog.close();
       await loadSavedListings();
       showToast(`Welcome to PROPINET GLOBAL, ${session.user.name.split(" ")[0]}.`);
+    } else if (form.id === "requestPasswordResetForm") {
+      const result = await apiRequest("/auth/password-reset/request", {
+        method: "POST", body: JSON.stringify({ email: values.email.trim() })
+      });
+      openDialog(`<div class="dialog-shell">${dialogHeader("ACCOUNT SECURITY", "Check your email")}<div class="dialog-note">${escapeHtml(result.message)}</div><button class="text-link" data-action="login">Back to login</button></div>`);
+    } else if (form.id === "resetPasswordForm") {
+      if (values.newPassword !== values.confirmPassword) throw new Error("New passwords do not match.");
+      const result = await apiRequest("/auth/password-reset/confirm", {
+        method: "POST", body: JSON.stringify({ token: resetToken, newPassword: values.newPassword })
+      });
+      resetToken = "";
+      clearSession();
+      openLogin();
+      showToast(result.message);
+    } else if (form.id === "changePasswordForm") {
+      if (values.newPassword !== values.confirmPassword) throw new Error("New passwords do not match.");
+      const result = await apiRequest("/auth/password", {
+        method: "POST",
+        body: JSON.stringify({ currentPassword: values.currentPassword, newPassword: values.newPassword })
+      });
+      clearSession();
+      dialog.close();
+      showToast(result.message);
     } else if (form.id === "loginForm" || form.id === "adminLoginForm") {
       const session = await apiRequest("/auth/login", {
         method: "POST",
@@ -1599,6 +1679,7 @@ document.addEventListener("click", async event => {
   }
   if (action === "account") openAccount();
   if (action === "login") openLogin();
+  if (action === "forgot-password") openForgotPassword();
   if (action === "sell") openListingForm("sale");
   if (action === "investments") await openInvestments();
   if (action === "investment-create") openInvestmentForm();
@@ -1756,10 +1837,22 @@ document.addEventListener("click", async event => {
     dialog.close();
     openSavedListings();
   }
+  if (action === "change-password") openChangePassword();
   if (action === "logout") {
+    let logoutError;
+    if (authToken) {
+      try {
+        await apiRequest("/auth/logout", { method: "POST" });
+      } catch (error) {
+        logoutError = error;
+        console.error("Could not invalidate the server session.", error);
+      }
+    }
     clearSession();
     dialog.close();
-    showToast("You have been logged out.");
+    showToast(logoutError
+      ? "You have been logged out on this device, but server session invalidation failed."
+      : "You have been logged out of all active sessions.");
   }
   if (action === "approve") {
     try {
@@ -1832,12 +1925,19 @@ document.addEventListener("keydown", event => {
   if ((event.key === "Enter" || event.key === " ") && event.target.matches(".listing-card")) { event.preventDefault(); openListingDetail(event.target.dataset.id); }
 });
 $("#year").textContent = new Date().getFullYear();
+if (resetToken) openResetPassword();
 initializeCurrencyControls();
 updateAccountButton();
 renderListings();
 void loadPlanCatalog();
 void loadAdvertising();
 void (async () => {
+  try {
+    const config = await apiRequest("/launch-config");
+    launchFeatures = { ...launchFeatures, ...config.features };
+  } catch (error) {
+    console.warn("Could not load the production launch configuration.", error);
+  }
   if (authToken) {
     try {
       const result = await apiRequest("/auth/me");

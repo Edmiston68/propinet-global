@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const Database = require('better-sqlite3');
+const acquireSqliteInstanceLock = require('./sqlite-instance-lock');
 const { initializeAdminUser: initializeAdminAccount } = require('./admin-bootstrap');
 const migrateSqliteSchema = require('./sqlite-migrations');
 const { migratePostgresAuthTokenVersion } = require('./auth-token-version-migration');
@@ -25,8 +26,23 @@ const productionEnvironment = validateAdminBootstrapEnvironment(process.env);
 const dbPath = useLocalPostgres
   ? ':memory:'
   : process.env.DATABASE_PATH || path.join(__dirname, '..', 'data', 'propinet.db');
-if (!useLocalPostgres) fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-const db = new Database(dbPath);
+if (!useLocalPostgres) {
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+}
+const sqliteLock = !useLocalPostgres && dbPath !== ':memory:'
+  ? acquireSqliteInstanceLock(dbPath, { production: productionEnvironment })
+  : null;
+let db;
+try {
+db = new Database(sqliteLock?.path || dbPath);
+if (sqliteLock) {
+  const closeDatabase = db.close.bind(db);
+  db.close = () => {
+    const result = closeDatabase();
+    sqliteLock.release();
+    return result;
+  };
+}
 
 if (!useLocalPostgres) db.pragma('journal_mode = WAL');
 db.pragma('foreign_keys = ON');
@@ -107,6 +123,14 @@ db.transaction(() => {
     window_started_at INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS auth_rate_limits_window ON auth_rate_limits (window_started_at);
+
+  CREATE TABLE IF NOT EXISTS password_reset_tokens (
+    token_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    auth_token_version INTEGER NOT NULL,
+    expires_at BIGINT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS password_reset_tokens_expiry ON password_reset_tokens (expires_at);
 
   CREATE TABLE IF NOT EXISTS saved_listings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -517,5 +541,17 @@ if (useLocalPostgres) {
 } else {
   initializeAdminUser();
   seedSampleListings();
+  acquireSqliteInstanceLock.secureDatabaseFiles(sqliteLock?.path || dbPath, {
+    production: productionEnvironment
+  });
   module.exports = db;
+}
+} catch (error) {
+  try {
+    if (db?.open) db.close();
+    else sqliteLock?.release();
+  } catch (closeError) {
+    throw new AggregateError([error, closeError], 'SQLite initialization and cleanup failed.');
+  }
+  throw error;
 }

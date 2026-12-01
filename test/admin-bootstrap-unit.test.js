@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const bcrypt = require('bcryptjs');
 const { test } = require('node:test');
 const { initializeAdminUser } = require('../src/admin-bootstrap');
+const { hashPassword } = require('../src/password-hash');
 
 const DEFAULT_ADMIN_EMAIL = 'admin@propinet.global';
 const DEFAULT_ADMIN_PASSWORD = 'Admin@1234';
@@ -91,6 +92,20 @@ test('existing legitimate administrator remains administrator with the same cred
   assert.equal(existingAdmin.is_admin, 1);
   assert.equal(existingAdmin.password_hash, passwordHash);
   assert.equal(database.users.length, 1);
+});
+
+test('bootstrap preserves a default administrator password changed to a versioned hash', async () => {
+  const passwordHash = await hashPassword('a long changed administrator password');
+  const existingAdmin = {
+    id: 1,
+    email: DEFAULT_ADMIN_EMAIL,
+    password_hash: passwordHash,
+    is_admin: 1
+  };
+  const database = createDatabase([existingAdmin]);
+  initialize(database, { email: DEFAULT_ADMIN_EMAIL });
+  assert.equal(existingAdmin.is_admin, 1);
+  assert.equal(existingAdmin.password_hash, passwordHash);
 });
 
 test('production replaces the default administrator without retaining default credentials', () => {

@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const Database = require('better-sqlite3');
 const { randomBytes } = require('node:crypto');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
@@ -30,23 +31,46 @@ test('business API supports moderated opportunities, alerts, groups, trades, and
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'propinet-business-'));
   const port = await availablePort();
   const baseUrl = `http://127.0.0.1:${port}`;
-  const serverProcess = spawn(process.execPath, ['server.js'], {
+  const databasePath = path.join(directory, 'nested', 'data', 'test.sqlite');
+  const childEnvironment = {
+    ...process.env,
+    NODE_ENV: 'development',
+    PROPINET_LOCAL_DEVELOPMENT: 'true',
+    HOST: '127.0.0.1',
+    JWT_SECRET: randomBytes(32).toString('hex'),
+    PORT: String(port),
+    DATABASE_PATH: databasePath,
+    CORS_ORIGIN: 'https://propinet.test',
+    RESEND_API_KEY: '',
+    EMAIL_FROM: '',
+    TWILIO_ACCOUNT_SID: '',
+    TWILIO_AUTH_TOKEN: '',
+    TWILIO_FROM_NUMBER: ''
+  };
+  for (const name of Object.keys(childEnvironment)) {
+    if (
+      name !== 'DATABASE_PATH'
+      && /^(?:DATABASE_|LOCAL_POSTGRES_|POSTGRES_|DB_|PG)/.test(name)
+    ) {
+      delete childEnvironment[name];
+    }
+  }
+  const serverProcess = spawn(process.execPath, ['-e', `
+    global.fetch = async input => {
+      const url = String(typeof input === 'string' ? input : input?.url);
+      if (!/^https:\\/\\/open\\.er-api\\.com\\/v6\\/latest\\/(?:GBP|USD)$/.test(url)) {
+        throw new Error(\`Blocked unexpected outbound fetch in business integration test: \${url}\`);
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ result: 'success', rates: { NGN: 2000 } })
+      };
+    };
+    require('./server');
+  `], {
     cwd: path.resolve(__dirname, '..'),
-    env: {
-      ...process.env,
-      NODE_ENV: 'development',
-      PROPINET_LOCAL_DEVELOPMENT: 'true',
-      HOST: '127.0.0.1',
-      JWT_SECRET: randomBytes(32).toString('hex'),
-      PORT: String(port),
-      DATABASE_PATH: path.join(directory, 'nested', 'data', 'test.sqlite'),
-      CORS_ORIGIN: 'https://propinet.test',
-      RESEND_API_KEY: '',
-      EMAIL_FROM: '',
-      TWILIO_ACCOUNT_SID: '',
-      TWILIO_AUTH_TOKEN: '',
-      TWILIO_FROM_NUMBER: ''
-    },
+    env: childEnvironment,
     stdio: ['ignore', 'ignore', 'pipe']
   });
   let serverErrors = '';
@@ -128,11 +152,18 @@ test('business API supports moderated opportunities, alerts, groups, trades, and
       name: 'Test Investor',
       email: 'investor@propinet.test',
       password: 'strong-test-password',
-      role: 'investor'
+      role: 'investor',
+      isAdmin: true,
+      is_admin: 1
     })
   });
   assert.equal(registration.response.status, 201);
+  assert.equal(registration.body.user.isAdmin, false);
   const investorToken = registration.body.token;
+  assert.equal((await jsonRequest(baseUrl, '/investor-groups')).response.status, 401);
+  const emptyInvestorGroups = await jsonRequest(baseUrl, '/investor-groups', { token: investorToken });
+  assert.equal(emptyInvestorGroups.response.status, 200);
+  assert.deepEqual(emptyInvestorGroups.body, { groups: [] });
   const internationalListing = await jsonRequest(baseUrl, '/listings', {
     method: 'POST',
     token: investorToken,
@@ -160,6 +191,12 @@ test('business API supports moderated opportunities, alerts, groups, trades, and
     })
   });
   assert.equal(secondRegistration.response.status, 201);
+  assert.equal((await jsonRequest(baseUrl, '/investment-orders')).response.status, 401);
+  const emptyOrders = await jsonRequest(baseUrl, '/investment-orders', {
+    token: secondRegistration.body.token
+  });
+  assert.equal(emptyOrders.response.status, 200);
+  assert.deepEqual(emptyOrders.body, { orders: [] });
   const invalidRole = await jsonRequest(baseUrl, '/auth/register', {
     method: 'POST',
     body: JSON.stringify({
@@ -170,6 +207,21 @@ test('business API supports moderated opportunities, alerts, groups, trades, and
     })
   });
   assert.equal(invalidRole.response.status, 400);
+
+  const initialOpportunities = await jsonRequest(baseUrl, '/investment-opportunities');
+  assert.equal(initialOpportunities.response.status, 200);
+  assert.deepEqual(initialOpportunities.body, { opportunities: [] });
+
+  assert.equal((await jsonRequest(baseUrl, '/investor-alerts')).response.status, 401);
+  const emptyPreferences = await jsonRequest(baseUrl, '/investor-alerts', { token: investorToken });
+  assert.equal(emptyPreferences.response.status, 200);
+  assert.deepEqual(emptyPreferences.body.alerts, {
+    locations: [],
+    investmentTypes: [],
+    minimumInvestment: null,
+    maximumInvestment: null,
+    emailEnabled: true
+  });
 
   const preferences = await jsonRequest(baseUrl, '/investor-alerts', {
     token: investorToken,
@@ -189,6 +241,16 @@ test('business API supports moderated opportunities, alerts, groups, trades, and
     investmentTypes: ['equity', 'property'],
     minimumInvestment: 1000000,
     maximumInvestment: 10000000,
+    emailEnabled: true
+  });
+  const otherUserPreferences = await jsonRequest(baseUrl, '/investor-alerts', {
+    token: secondRegistration.body.token
+  });
+  assert.deepEqual(otherUserPreferences.body.alerts, {
+    locations: [],
+    investmentTypes: [],
+    minimumInvestment: null,
+    maximumInvestment: null,
     emailEnabled: true
   });
 
@@ -223,6 +285,10 @@ test('business API supports moderated opportunities, alerts, groups, trades, and
   assert.equal(verify.response.status, 200);
   assert.equal(verify.body.matchedInvestors, 1);
   assert.equal(verify.body.notifications[0].status, 'disabled');
+  const verifiedOpportunities = await jsonRequest(baseUrl, '/investment-opportunities');
+  assert.equal(verifiedOpportunities.response.status, 200);
+  assert.equal(verifiedOpportunities.body.opportunities.length, 1);
+  assert.equal(verifiedOpportunities.body.opportunities[0].id, proposal.body.opportunity.id);
   const duplicateVerify = await jsonRequest(baseUrl, `/admin/investment-opportunities/${proposal.body.opportunity.id}/verify`, {
     method: 'POST',
     token: adminToken
@@ -305,9 +371,14 @@ test('business API supports moderated opportunities, alerts, groups, trades, and
     }
   );
   assert.equal(secondOrder.response.status, 201);
+
   const ownOrders = await jsonRequest(baseUrl, '/investment-orders', { token: investorToken });
   assert.equal(ownOrders.body.orders.length, 1);
   assert.equal(ownOrders.body.orders[0].opportunityTitle, 'Reviewed source opportunity');
+  const secondUserOrders = await jsonRequest(baseUrl, '/investment-orders', {
+    token: secondRegistration.body.token
+  });
+  assert.deepEqual(secondUserOrders.body.orders.map(order => order.id), [secondOrder.body.order.id]);
   const adminDashboard = await jsonRequest(baseUrl, '/admin/dashboard', { token: adminToken });
   assert.equal(adminDashboard.body.stats.pendingInvestmentOrders, 2);
   assert.equal(adminDashboard.body.investmentOrders.length, 2);
@@ -321,6 +392,47 @@ test('business API supports moderated opportunities, alerts, groups, trades, and
     }
   );
   assert.equal(unauthorizedReview.response.status, 403);
+  const reviewFailureDatabase = new Database(databasePath);
+  try {
+    reviewFailureDatabase.exec(`
+      CREATE TRIGGER reject_investment_order_audit
+      BEFORE INSERT ON admin_audit_log
+      WHEN NEW.action = 'investment_order_reviewed'
+      BEGIN
+        SELECT RAISE(ABORT, 'characterization investment audit failure');
+      END;
+    `);
+  } finally {
+    reviewFailureDatabase.close();
+  }
+  const failedOrderReview = await jsonRequest(
+    baseUrl,
+    `/admin/investment-orders/${firstOrder.body.order.id}/review`,
+    {
+      method: 'POST',
+      token: adminToken,
+      body: JSON.stringify({ status: 'approved' })
+    }
+  );
+  assert.equal(failedOrderReview.response.status, 500);
+  const verifyFailedOrderReview = new Database(databasePath);
+  try {
+    assert.equal(
+      verifyFailedOrderReview.prepare('SELECT status FROM investment_orders WHERE id = ?')
+        .get(firstOrder.body.order.id).status,
+      'submitted'
+    );
+    assert.equal(
+      verifyFailedOrderReview.prepare(`
+        SELECT COUNT(*) AS count FROM admin_audit_log
+        WHERE action = 'investment_order_reviewed'
+      `).get().count,
+      0
+    );
+    verifyFailedOrderReview.exec('DROP TRIGGER reject_investment_order_audit');
+  } finally {
+    verifyFailedOrderReview.close();
+  }
   const approveOrder = await jsonRequest(
     baseUrl,
     `/admin/investment-orders/${firstOrder.body.order.id}/review`,
@@ -370,6 +482,51 @@ test('business API supports moderated opportunities, alerts, groups, trades, and
     { token: secondRegistration.body.token }
   );
   assert.equal(orderAfterCancel.body.orders[0].status, 'cancelled');
+
+  const concurrentOpportunity = await jsonRequest(baseUrl, '/admin/external-investment-opportunities', {
+    method: 'POST',
+    token: adminToken,
+    body: JSON.stringify({
+      title: 'Concurrent reservation fixture',
+      description: 'Synthetic opportunity for target-reservation characterization.',
+      location: 'Lagos',
+      investmentType: 'equity',
+      minimumInvestment: 1000000,
+      targetAmount: 10000000,
+      riskDisclosure: 'Synthetic test data only; no investment or payment is made.',
+      sourceName: 'Test source',
+      sourceUrl: 'https://investments.example.test/concurrency'
+    })
+  });
+  assert.equal(concurrentOpportunity.response.status, 201);
+  const concurrentOrders = await Promise.all([
+    jsonRequest(baseUrl, `/investment-opportunities/${concurrentOpportunity.body.opportunity.id}/orders`, {
+      method: 'POST',
+      token: investorToken,
+      body: JSON.stringify({ amount: 6000000 })
+    }),
+    jsonRequest(baseUrl, `/investment-opportunities/${concurrentOpportunity.body.opportunity.id}/orders`, {
+      method: 'POST',
+      token: secondRegistration.body.token,
+      body: JSON.stringify({ amount: 6000000 })
+    })
+  ]);
+  assert.deepEqual(
+    concurrentOrders.map(result => result.response.status).sort(),
+    [201, 409]
+  );
+  const verifyReservations = new Database(databasePath);
+  try {
+    assert.equal(
+      verifyReservations.prepare(`
+        SELECT COALESCE(SUM(amount), 0) AS reserved
+        FROM investment_orders WHERE opportunity_id = ? AND status IN ('submitted', 'approved')
+      `).get(concurrentOpportunity.body.opportunity.id).reserved,
+      6000000
+    );
+  } finally {
+    verifyReservations.close();
+  }
 
   const externalProperty = await jsonRequest(baseUrl, '/admin/external-property-listings', {
     method: 'POST',
@@ -464,6 +621,26 @@ test('business API supports moderated opportunities, alerts, groups, trades, and
   });
   assert.equal(groupCreate.response.status, 201);
   const groupId = groupCreate.body.group.id;
+  assert.equal((await jsonRequest(baseUrl, `/investor-groups/${groupId}`)).response.status, 401);
+  const missingGroup = await jsonRequest(baseUrl, '/investor-groups/999999', { token: investorToken });
+  assert.equal(missingGroup.response.status, 404);
+  assert.deepEqual(missingGroup.body, { message: 'Investor group not found.' });
+  const emptyGroupDetails = await jsonRequest(baseUrl, `/investor-groups/${groupId}`, {
+    token: investorToken
+  });
+  assert.equal(emptyGroupDetails.response.status, 200);
+  assert.deepEqual(emptyGroupDetails.body.posts, []);
+  assert.deepEqual(emptyGroupDetails.body.proposals, []);
+  const ownerGroups = await jsonRequest(baseUrl, '/investor-groups', { token: investorToken });
+  assert.equal(ownerGroups.response.status, 200);
+  assert.equal(ownerGroups.body.groups.length, 1);
+  assert.equal(ownerGroups.body.groups[0].id, groupId);
+  assert.equal(ownerGroups.body.groups[0].member_count, 1);
+  assert.equal(ownerGroups.body.groups[0].is_member, 1);
+  const secondUserGroups = await jsonRequest(baseUrl, '/investor-groups', {
+    token: secondRegistration.body.token
+  });
+  assert.equal(secondUserGroups.body.groups[0].is_member, 0);
   const privateGroup = await jsonRequest(baseUrl, `/investor-groups/${groupId}`, {
     token: secondRegistration.body.token
   });
@@ -473,6 +650,11 @@ test('business API supports moderated opportunities, alerts, groups, trades, and
     token: secondRegistration.body.token
   });
   assert.equal(membership.response.status, 201);
+  const joinedUserGroups = await jsonRequest(baseUrl, '/investor-groups', {
+    token: secondRegistration.body.token
+  });
+  assert.equal(joinedUserGroups.body.groups[0].member_count, 2);
+  assert.equal(joinedUserGroups.body.groups[0].is_member, 1);
   const groupPost = await jsonRequest(baseUrl, `/investor-groups/${groupId}/posts`, {
     method: 'POST',
     token: investorToken,
@@ -489,6 +671,39 @@ test('business API supports moderated opportunities, alerts, groups, trades, and
     })
   });
   assert.equal(groupProposal.response.status, 201);
+  const voteFailureDatabase = new Database(databasePath);
+  try {
+    voteFailureDatabase.exec(`
+      CREATE TRIGGER reject_group_vote
+      BEFORE INSERT ON investor_group_votes
+      BEGIN
+        SELECT RAISE(ABORT, 'characterization vote failure');
+      END;
+    `);
+  } finally {
+    voteFailureDatabase.close();
+  }
+  const failedVote = await jsonRequest(
+    baseUrl,
+    `/investor-group-proposals/${groupProposal.body.proposal.id}/vote`,
+    {
+      method: 'POST',
+      token: investorToken,
+      body: JSON.stringify({ vote: 'support' })
+    }
+  );
+  assert.equal(failedVote.response.status, 500);
+  const verifyFailedVote = new Database(databasePath);
+  try {
+    assert.equal(
+      verifyFailedVote.prepare('SELECT COUNT(*) AS count FROM investor_group_votes WHERE proposal_id = ?')
+        .get(groupProposal.body.proposal.id).count,
+      0
+    );
+    verifyFailedVote.exec('DROP TRIGGER reject_group_vote');
+  } finally {
+    verifyFailedVote.close();
+  }
   const vote = await jsonRequest(baseUrl, `/investor-group-proposals/${groupProposal.body.proposal.id}/vote`, {
     method: 'POST',
     token: investorToken,
@@ -562,6 +777,62 @@ test('business API supports moderated opportunities, alerts, groups, trades, and
     token: adminToken
   });
   assert.equal(verifyCleaner.response.status, 200);
+
+  const savedListingFailureDatabase = new Database(databasePath);
+  let inactiveListingId;
+  try {
+    const inactiveListing = savedListingFailureDatabase.prepare(`
+      INSERT INTO listings (title, type, location, description, status, owner_id)
+      VALUES (?, 'sale', ?, ?, 'pending', ?)
+    `).run(
+      'Inactive saved-listing fixture',
+      'Isolated test location',
+      'Listing must not be saveable before moderation.',
+      registration.body.user.id
+    );
+    inactiveListingId = Number(inactiveListing.lastInsertRowid);
+  } finally {
+    savedListingFailureDatabase.close();
+  }
+  const invalidSavedListing = await jsonRequest(baseUrl, '/saved-listings/not-a-listing', {
+    method: 'POST',
+    token: investorToken
+  });
+  assert.equal(invalidSavedListing.response.status, 400);
+  assert.deepEqual(invalidSavedListing.body, { message: 'A valid listing ID is required.' });
+  const inactiveSavedListing = await jsonRequest(
+    baseUrl,
+    `/saved-listings/${inactiveListingId}`,
+    { method: 'POST', token: investorToken }
+  );
+  assert.equal(inactiveSavedListing.response.status, 404);
+  assert.deepEqual(inactiveSavedListing.body, { message: 'Listing not found.' });
+  const cleanupSavedListingFixture = new Database(databasePath);
+  try {
+    cleanupSavedListingFixture.prepare('DELETE FROM listings WHERE id = ?').run(inactiveListingId);
+  } finally {
+    cleanupSavedListingFixture.close();
+  }
+
+  assert.equal((await jsonRequest(baseUrl, '/cleaning-requests')).response.status, 401);
+  const emptyProviderRequests = await jsonRequest(baseUrl, '/cleaning-requests', {
+    token: secondRegistration.body.token
+  });
+  assert.equal(emptyProviderRequests.response.status, 200);
+  assert.deepEqual(emptyProviderRequests.body, { requests: [] });
+  for (const requestedDate of ['9999-99-99', '9999-02-29', '9999-01-15extra']) {
+    const invalidRequest = await jsonRequest(baseUrl, '/cleaning-requests', {
+      method: 'POST',
+      token: investorToken,
+      body: JSON.stringify({
+        listingId: Number(cleanerListing.body.listing.id),
+        requestedDate,
+        location: 'Ikeja, Lagos',
+        details: 'Move-in clean.'
+      })
+    });
+    assert.equal(invalidRequest.response.status, 400);
+  }
   const serviceRequest = await jsonRequest(baseUrl, '/cleaning-requests', {
     method: 'POST',
     token: investorToken,
@@ -644,6 +915,36 @@ test('business API supports moderated opportunities, alerts, groups, trades, and
     body: JSON.stringify({ status: 'reviewed', notes: '' })
   });
   assert.equal(unauthorizedReportReview.response.status, 403);
+  const reportFailureDatabase = new Database(databasePath);
+  try {
+    reportFailureDatabase.exec(`
+      CREATE TRIGGER reject_report_audit
+      BEFORE INSERT ON admin_audit_log
+      WHEN NEW.action = 'report_reviewed'
+      BEGIN
+        SELECT RAISE(ABORT, 'characterization report audit failure');
+      END;
+    `);
+  } finally {
+    reportFailureDatabase.close();
+  }
+  const failedReportReview = await jsonRequest(baseUrl, `/admin/reports/${submittedReport.body.id}/review`, {
+    method: 'POST',
+    token: adminToken,
+    body: JSON.stringify({ status: 'reviewed', notes: 'Characterize rollback.' })
+  });
+  assert.equal(failedReportReview.response.status, 500);
+  const verifyFailedReportReview = new Database(databasePath);
+  try {
+    assert.equal(
+      verifyFailedReportReview.prepare('SELECT status FROM reports WHERE id = ?')
+        .get(submittedReport.body.id).status,
+      'new'
+    );
+    verifyFailedReportReview.exec('DROP TRIGGER reject_report_audit');
+  } finally {
+    verifyFailedReportReview.close();
+  }
   const markReportReviewed = await jsonRequest(baseUrl, `/admin/reports/${submittedReport.body.id}/review`, {
     method: 'POST',
     token: adminToken,
@@ -696,6 +997,41 @@ test('business API supports moderated opportunities, alerts, groups, trades, and
     })
   });
   assert.equal(mechanicListing.response.status, 201);
+  const sampleVerificationDatabase = new Database(databasePath);
+  let sampleListingId;
+  try {
+    const sampleListing = sampleVerificationDatabase.prepare(`
+      INSERT INTO listings (title, type, location, description, status, is_sample)
+      VALUES (?, 'sale', ?, ?, 'pending', 1)
+    `).run(
+      'Sample verification fixture',
+      'Isolated test location',
+      'Sample listings cannot be verified.'
+    );
+    sampleListingId = Number(sampleListing.lastInsertRowid);
+  } finally {
+    sampleVerificationDatabase.close();
+  }
+  const sampleVerification = await jsonRequest(
+    baseUrl,
+    `/admin/listings/${sampleListingId}/verify`,
+    { method: 'POST', token: adminToken }
+  );
+  assert.equal(sampleVerification.response.status, 400);
+  assert.deepEqual(sampleVerification.body, {
+    message: 'Illustrative sample listings cannot be verified.'
+  });
+  const cleanupSampleListing = new Database(databasePath);
+  try {
+    assert.deepEqual(
+      cleanupSampleListing.prepare('SELECT status, is_verified FROM listings WHERE id = ?')
+        .get(sampleListingId),
+      { status: 'pending', is_verified: 0 }
+    );
+    cleanupSampleListing.prepare('DELETE FROM listings WHERE id = ?').run(sampleListingId);
+  } finally {
+    cleanupSampleListing.close();
+  }
   const invalidExternal = await jsonRequest(baseUrl, '/admin/external-investment-opportunities', {
     method: 'POST',
     token: adminToken,
@@ -748,4 +1084,224 @@ test('business API supports moderated opportunities, alerts, groups, trades, and
     })
   });
   assert.equal(limitedRegistration.response.status, 429);
+
+  const memberToken = secondRegistration.body.token;
+  const adminEndpoints = [
+    ['GET', '/admin/dashboard'],
+    ['POST', '/admin/reports/1/review'],
+    ['DELETE', '/admin/users/1'],
+    ['POST', '/admin/listings/1/verify'],
+    ['POST', '/admin/listings/1/remove'],
+    ['POST', '/admin/investment-orders/1/review'],
+    ['POST', '/admin/investment-opportunities/1/verify'],
+    ['POST', '/admin/external-investment-opportunities'],
+    ['POST', '/admin/external-property-listings'],
+    ['GET', '/admin/monetization'],
+    ['PUT', '/admin/monetization/config'],
+    ['POST', '/admin/monetization/charges'],
+    ['POST', '/admin/monetization/campaigns/1/review'],
+    ['POST', '/admin/monetization/campaigns/1/cancel'],
+    ['POST', '/admin/monetization/advertisements/1/cancel'],
+    ['POST', '/admin/monetization/subscriptions/1/cancel']
+  ];
+  for (const [method, endpoint] of adminEndpoints) {
+    const result = await jsonRequest(baseUrl, endpoint, {
+      method,
+      token: memberToken,
+      body: method === 'GET' ? undefined : JSON.stringify({})
+    });
+    assert.equal(result.response.status, 403, `${method} ${endpoint} must reject ordinary users`);
+    assert.equal(result.body.message, 'Admin access required.');
+  }
+
+  const parallelLogin = await jsonRequest(baseUrl, '/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({
+      email: 'member@propinet.test',
+      password: 'strong-test-password'
+    })
+  });
+  assert.equal(parallelLogin.response.status, 200);
+  const unauthorizedLogout = await jsonRequest(baseUrl, '/auth/logout', { method: 'POST' });
+  assert.equal(unauthorizedLogout.response.status, 401);
+  const logout = await jsonRequest(baseUrl, '/auth/logout', {
+    method: 'POST',
+    token: memberToken
+  });
+  assert.equal(logout.response.status, 200);
+  const revokedSession = await jsonRequest(baseUrl, '/auth/me', { token: memberToken });
+  assert.equal(revokedSession.response.status, 401);
+  const revokedParallelSession = await jsonRequest(baseUrl, '/auth/me', { token: parallelLogin.body.token });
+  assert.equal(revokedParallelSession.response.status, 401);
+  const relogin = await jsonRequest(baseUrl, '/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({
+      email: 'member@propinet.test',
+      password: 'strong-test-password'
+    })
+  });
+  assert.equal(relogin.response.status, 200);
+  const activeSession = await jsonRequest(baseUrl, '/auth/me', { token: relogin.body.token });
+  assert.equal(activeSession.response.status, 200);
+
+  const database = new Database(databasePath);
+  try {
+    database.exec('ALTER TABLE investor_groups RENAME TO investor_groups_unavailable');
+  } finally {
+    database.close();
+  }
+  const failedInvestorGroups = await jsonRequest(baseUrl, '/investor-groups', { token: investorToken });
+  assert.equal(failedInvestorGroups.response.status, 500);
+  assert.deepEqual(failedInvestorGroups.body, { message: 'Internal server error.' });
+  const restoreDatabase = new Database(databasePath);
+  try {
+    restoreDatabase.exec('ALTER TABLE investor_groups_unavailable RENAME TO investor_groups');
+  } finally {
+    restoreDatabase.close();
+  }
+  const brokenGroupDetailsDatabase = new Database(databasePath);
+  try {
+    brokenGroupDetailsDatabase.exec('ALTER TABLE investor_group_posts RENAME TO investor_group_posts_unavailable');
+  } finally {
+    brokenGroupDetailsDatabase.close();
+  }
+  const failedGroupDetails = await jsonRequest(baseUrl, `/investor-groups/${groupId}`, {
+    token: investorToken
+  });
+  assert.equal(failedGroupDetails.response.status, 500);
+  assert.deepEqual(failedGroupDetails.body, { message: 'Internal server error.' });
+  const restoredGroupDetailsDatabase = new Database(databasePath);
+  try {
+    restoredGroupDetailsDatabase.exec('ALTER TABLE investor_group_posts_unavailable RENAME TO investor_group_posts');
+  } finally {
+    restoredGroupDetailsDatabase.close();
+  }
+
+  const savedCleaner = await jsonRequest(baseUrl, `/saved-listings/${cleanerListing.body.listing.id}`, {
+    method: 'POST',
+    token: investorToken
+  });
+  assert.equal(savedCleaner.response.status, 201);
+  assert.deepEqual(savedCleaner.body, { saved: true, message: 'Listing saved.' });
+  const unsavedCleaner = await jsonRequest(baseUrl, `/saved-listings/${cleanerListing.body.listing.id}`, {
+    method: 'POST',
+    token: investorToken
+  });
+  assert.equal(unsavedCleaner.response.status, 200);
+  assert.deepEqual(unsavedCleaner.body, {
+    saved: false,
+    message: 'Listing removed from saved items.'
+  });
+  const savedCleanerList = await jsonRequest(baseUrl, '/saved-listings', { token: investorToken });
+  assert.deepEqual(savedCleanerList.body, { listings: [] });
+
+  const removeMechanicListing = await jsonRequest(
+    baseUrl,
+    `/admin/listings/${mechanicListing.body.listing.id}/remove`,
+    { method: 'POST', token: adminToken }
+  );
+  assert.equal(removeMechanicListing.response.status, 200);
+  assert.deepEqual(removeMechanicListing.body, { message: 'Listing removed.' });
+  const removeMissingListing = await jsonRequest(baseUrl, '/admin/listings/999999999/remove', {
+    method: 'POST',
+    token: adminToken
+  });
+  assert.equal(removeMissingListing.response.status, 404);
+  assert.deepEqual(removeMissingListing.body, { message: 'Listing not found.' });
+  const activeListingsAfterRemoval = await jsonRequest(baseUrl, '/listings');
+  assert.equal(
+    activeListingsAfterRemoval.body.listings.some(
+      listing => listing.id === mechanicListing.body.listing.id
+    ),
+    false
+  );
+  const removedListingDetail = await jsonRequest(
+    baseUrl,
+    `/listings/${mechanicListing.body.listing.id}`
+  );
+  assert.equal(removedListingDetail.response.status, 404);
+
+  const invalidUserRemoval = await jsonRequest(baseUrl, '/admin/users/not-a-user', {
+    method: 'DELETE',
+    token: adminToken
+  });
+  assert.equal(invalidUserRemoval.response.status, 400);
+  assert.deepEqual(invalidUserRemoval.body, { message: 'A valid user ID is required.' });
+  const missingUserRemoval = await jsonRequest(baseUrl, '/admin/users/999999999', {
+    method: 'DELETE',
+    token: adminToken
+  });
+  assert.equal(missingUserRemoval.response.status, 404);
+  assert.deepEqual(missingUserRemoval.body, { message: 'User not found.' });
+  const selfRemoval = await jsonRequest(baseUrl, `/admin/users/${adminLogin.body.user.id}`, {
+    method: 'DELETE',
+    token: adminToken
+  });
+  assert.equal(selfRemoval.response.status, 400);
+  assert.deepEqual(selfRemoval.body, {
+    message: 'You cannot remove your own administrator account.'
+  });
+  const soleAdministratorDatabase = new Database(databasePath);
+  try {
+    assert.equal(
+      soleAdministratorDatabase.prepare('SELECT COUNT(*) AS total FROM users WHERE is_admin = 1').get().total,
+      1
+    );
+    assert.ok(
+      soleAdministratorDatabase.prepare('SELECT id FROM users WHERE id = ?').get(adminLogin.body.user.id),
+      'The sole administrator must remain after the protected removal request.'
+    );
+  } finally {
+    soleAdministratorDatabase.close();
+  }
+
+  const removalFixtureDatabase = new Database(databasePath);
+  let removableUserId;
+  try {
+    const removableUser = removalFixtureDatabase.prepare(`
+      INSERT INTO users (name, email, password_hash, role)
+      VALUES (?, ?, ?, ?)
+    `).run('Removal fixture', 'removal-fixture@propinet.test', 'unused-test-hash', 'buyer');
+    removableUserId = Number(removableUser.lastInsertRowid);
+  } finally {
+    removalFixtureDatabase.close();
+  }
+  const removedUser = await jsonRequest(baseUrl, `/admin/users/${removableUserId}`, {
+    method: 'DELETE',
+    token: adminToken
+  });
+  assert.equal(removedUser.response.status, 200);
+  assert.deepEqual(removedUser.body, { message: 'User removed.' });
+  const verifyRemovalDatabase = new Database(databasePath);
+  try {
+    assert.equal(
+      verifyRemovalDatabase.prepare('SELECT id FROM users WHERE id = ?').get(removableUserId),
+      undefined
+    );
+    assert.deepEqual(
+      verifyRemovalDatabase.prepare(`
+        SELECT action, details FROM admin_audit_log
+        WHERE action = 'user_removed'
+      `).get(),
+      { action: 'user_removed', details: JSON.stringify({ userId: removableUserId }) }
+    );
+    assert.equal(
+      verifyRemovalDatabase.prepare(`
+        SELECT status FROM listings WHERE id = ?
+      `).get(mechanicListing.body.listing.id).status,
+      'removed'
+    );
+    assert.deepEqual(
+      verifyRemovalDatabase.prepare(`
+        SELECT action, details FROM admin_audit_log
+        WHERE action = 'listing_removed'
+      `).get(),
+      {
+        action: 'listing_removed',
+        details: JSON.stringify({ listingId: mechanicListing.body.listing.id })
+      }
+    );
+  } finally {
+    verifyRemovalDatabase.close();
+  }
 });

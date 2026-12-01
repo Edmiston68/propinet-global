@@ -5,6 +5,8 @@ const {
   validateJwtSecretEnvironment
 } = require('./src/runtime-environment');
 const { parseAllowedOrigins } = require('./src/origins');
+const { createLaunchFeatureGate, getLaunchFeatures } = require('./src/launch-features');
+const createAsyncDatabase = require('./src/async-database');
 const port = Number(process.env.PORT || 3000);
 const productionEnvironment = isProductionEnvironment(process.env);
 validateJwtSecretEnvironment(process.env);
@@ -21,20 +23,45 @@ const {
   logNotificationConfiguration,
   notificationSummary,
   sendAdminEmailNotification,
-  sendEnquiryNotifications
+  sendEnquiryNotifications,
+  sendPasswordResetEmail
 } = require('./src/notifications');
+if (process.env.DATABASE_BACKEND === 'postgres') {
+  throw new Error(
+    'PostgreSQL application startup is unavailable until all application database callers are integrated.'
+  );
+}
+const databaseEnvironment = productionEnvironment
+  ? { ...process.env, NODE_ENV: 'production' }
+  : process.env;
+if (productionEnvironment || process.env.DATABASE_BACKEND) {
+  createAsyncDatabase.resolveDatabaseConfig(databaseEnvironment);
+}
 const db = require('./src/db');
 const businessRouter = require('./src/business');
 const monetizationRouter = require('./src/monetization');
-const { registerUser, loginUser, AuthError, requireAuth, requireAdmin, getUserById, sanitizeUser } = require('./src/auth');
+const { AuthError, createAuth, sanitizeUser } = require('./src/auth');
 const { countryCurrency } = require('./currency-data');
 const { createAuthRateLimits } = require('./src/auth-rate-limit');
+const authDatabaseAdapter = require('./src/auth-database');
+const securityHeaders = require('./src/security-headers');
 const asyncHandler = require('./src/async-handler');
 
 const app = express();
-const authRateLimits = createAuthRateLimits();
+let authDatabase = null;
+let authServices = null;
+let authRateLimits = null;
+let asyncAuthDatabase = null;
+const requireAuth = (req, res, next) => authServices.requireAuth(req, res, next);
+const requireAdmin = (req, res, next) => authServices.requireAdmin(req, res, next);
+const registerRateLimit = (req, res, next) => authRateLimits.register(req, res, next);
+const loginRateLimit = (req, res, next) => authRateLimits.login(req, res, next);
+const resetRequestRateLimit = (req, res, next) => authRateLimits.resetRequest(req, res, next);
+const resetAttemptRateLimit = (req, res, next) => authRateLimits.resetAttempt(req, res, next);
+app.disable('x-powered-by');
 app.set('trust proxy', trustProxy);
 
+app.use(securityHeaders);
 app.use(cors({
   origin: (origin, callback) => {
     if (!origin || allowedOrigins.has(origin)) {
@@ -55,6 +82,7 @@ app.use(express.json({
 }));
 app.use(express.urlencoded({ extended: true }));
 app.use(morgan('dev'));
+app.use('/api', createLaunchFeatureGate(process.env));
 
 app.get('/', (_req, res) => {
   res.sendFile(path.join(__dirname, 'index.html'));
@@ -115,9 +143,38 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true, service: 'propinet-global-api', timestamp: new Date().toISOString() });
 });
 
-app.post('/api/auth/register', authRateLimits.register, asyncHandler(async (req, res) => {
+app.get('/api/launch-config', (_req, res) => {
+  res.json({
+    features: getLaunchFeatures(process.env),
+    investorGroups: {
+      nonBinding: true
+    }
+  });
+});
+
+const isDatabaseReady = () => {
+  const legacyReady = typeof db.open === 'boolean'
+    ? db.open
+    : typeof db.worker?.threadId === 'number' && db.worker.threadId !== -1;
+  if (!legacyReady) return false;
+  if (asyncAuthDatabase) {
+    return typeof asyncAuthDatabase.isReady === 'function' && asyncAuthDatabase.isReady();
+  }
+  return authDatabase === db;
+};
+
+app.get('/api/ready', (_req, res) => {
+  const ready = !shutdownRequested && Boolean(server?.listening) && isDatabaseReady();
+  res.status(ready ? 200 : 503).json({
+    ok: ready,
+    service: 'propinet-global-api',
+    status: ready ? 'ready' : 'not_ready'
+  });
+});
+
+app.post('/api/auth/register', registerRateLimit, asyncHandler(async (req, res) => {
   try {
-    const result = await registerUser(req.body || {});
+    const result = await authServices.registerUser(req.body || {});
     res.status(201).json(result);
   } catch (error) {
     if (!(error instanceof AuthError)) throw error;
@@ -125,9 +182,9 @@ app.post('/api/auth/register', authRateLimits.register, asyncHandler(async (req,
   }
 }));
 
-app.post('/api/auth/login', authRateLimits.login, asyncHandler(async (req, res) => {
+app.post('/api/auth/login', loginRateLimit, asyncHandler(async (req, res) => {
   try {
-    const result = await loginUser(req.body || {});
+    const result = await authServices.loginUser(req.body || {});
     res.json(result);
   } catch (error) {
     if (!(error instanceof AuthError)) throw error;
@@ -135,13 +192,54 @@ app.post('/api/auth/login', authRateLimits.login, asyncHandler(async (req, res) 
   }
 }));
 
-app.get('/api/auth/me', requireAuth, (req, res) => {
-  const user = getUserById(req.user.sub);
+app.post('/api/auth/password-reset/request', resetRequestRateLimit, (req, res) => {
+  const body = req.body || {};
+  asyncHandler.track(() => authServices.requestPasswordReset(body)).catch(() => {
+    console.error('Password reset request or delivery failed.');
+  });
+  res.json({ message: 'If an account exists, password reset instructions may be sent.' });
+});
+
+app.post('/api/auth/password-reset/confirm', resetAttemptRateLimit, asyncHandler(async (req, res) => {
+  try {
+    await authServices.resetPassword(req.body || {});
+    res.json({ message: 'Password reset. Please log in again.' });
+  } catch (error) {
+    if (!(error instanceof AuthError)) throw error;
+    res.status(400).json({ message: error.message });
+  }
+}));
+
+app.post('/api/auth/password', requireAuth, (req, _res, next) => {
+  req.body = { ...req.body, email: req.user.email };
+  next();
+}, loginRateLimit, asyncHandler(async (req, res) => {
+  try {
+    await authServices.changePassword(
+      req.user.sub,
+      req.user.authTokenVersion ?? 0,
+      req.body
+    );
+    res.json({ message: 'Password changed. Please log in again.' });
+  } catch (error) {
+    if (!(error instanceof AuthError)) throw error;
+    res.status(error.message === 'Current password is incorrect.' ? 401 : 400)
+      .json({ message: error.message });
+  }
+}));
+
+app.get('/api/auth/me', requireAuth, asyncHandler(async (req, res) => {
+  const user = await authServices.getUserById(req.user.sub);
   if (!user) {
     return res.status(404).json({ message: 'User not found.' });
   }
   res.json({ user });
-});
+}));
+
+app.post('/api/auth/logout', requireAuth, asyncHandler(async (req, res) => {
+  await authServices.revokeUserTokens(req.user.sub);
+  res.json({ message: 'You have been logged out of all active sessions.' });
+}));
 
 app.get('/api/listings', (req, res) => {
   db.prepare(`
@@ -156,7 +254,9 @@ app.get('/api/listings', (req, res) => {
         WHERE a.listing_id = listings.id AND a.status = 'active' AND datetime(a.ends_at) > CURRENT_TIMESTAMP
       )
   `).run();
-  const rows = db.prepare(`
+
+  const typeFilter = req.query.type ? String(req.query.type).toLowerCase() : null;
+  let query = `
     SELECT l.*,
       (SELECT p.display_name FROM subscriptions s
         JOIN monetization_plans p ON p.plan_key = s.plan_key
@@ -165,18 +265,29 @@ app.get('/api/listings', (req, res) => {
         ORDER BY datetime(s.ends_at) DESC LIMIT 1) AS premium_plan
     FROM listings l
     WHERE l.status = 'active'
+  `;
+
+  if (typeFilter) {
+    query += ` AND LOWER(l.type) = ?`;
+  }
+
+  query += `
     ORDER BY l.is_featured DESC, CASE WHEN premium_plan IS NOT NULL THEN 1 ELSE 0 END DESC, l.created_at DESC
-  `).all();
+  `;
+
+  const rows = typeFilter
+    ? db.prepare(query).all(typeFilter)
+    : db.prepare(query).all();
 
   res.json({ listings: rows.map(safeListing) });
 });
 
-app.get('/api/listings/:id', (req, res) => {
+app.get('/api/listings/:id', asyncHandler(async (req, res) => {
   const listingId = Number(req.params.id);
   if (!Number.isSafeInteger(listingId) || listingId < 1) {
     return res.status(400).json({ message: 'A valid listing ID is required.' });
   }
-  const row = db.prepare(`
+  const row = await authDatabaseAdapter.get(authDatabase, `
     SELECT l.*,
       (SELECT p.display_name FROM subscriptions s
         JOIN monetization_plans p ON p.plan_key = s.plan_key
@@ -184,17 +295,17 @@ app.get('/api/listings/:id', (req, res) => {
           AND s.plan_key IN ('property_owner', 'agent', 'builder', 'engineer', 'cleaner', 'mechanic', 'technician')
         ORDER BY datetime(s.ends_at) DESC LIMIT 1) AS premium_plan
     FROM listings l WHERE l.id = ? AND l.status = ?
-  `).get(listingId, 'active');
+  `, [listingId, 'active']);
   if (!row) {
     return res.status(404).json({ message: 'Listing not found.' });
   }
   res.json({ listing: safeListing(row) });
-});
+}));
 
 app.post('/api/listings', requireAuth, asyncHandler(async (req, res) => {
   const { title, type, propertyType, location, countryCode, price, description, image, owner, contact, beds, baths, size } = req.body || {};
   const allowedTypes = new Set([
-    'sale', 'rent', 'lease', 'development', 'vehicle', 'machinery', 'mechanic', 'cleaning'
+    'sale', 'rent', 'lease', 'development', 'vehicle', 'machinery', 'mechanic', 'cleaning', 'builders', 'engineer', 'technician'
   ]);
   const listingCountryCode = String(countryCode || 'NG').trim().toUpperCase();
   const listingCurrency = countryCurrency(listingCountryCode);
@@ -245,33 +356,46 @@ app.post('/api/listings', requireAuth, asyncHandler(async (req, res) => {
   });
 }));
 
-app.get('/api/admin/dashboard', requireAuth, requireAdmin, (req, res) => {
-  const listings = db.prepare('SELECT * FROM listings ORDER BY created_at DESC').all();
-  const users = db.prepare('SELECT id, name, email, role, is_admin, created_at FROM users ORDER BY created_at DESC').all();
-  const messages = db.prepare(`
-    SELECT m.*, l.title AS listingTitle
-    FROM messages m
-    LEFT JOIN listings l ON l.id = m.listing_id
-    ORDER BY m.created_at DESC
-  `).all();
-  const reports = db.prepare(`
-    SELECT r.*, COALESCE(l.title, r.listing_title) AS listingTitle,
-      reviewer.name AS reviewedByName
-    FROM reports r
-    LEFT JOIN listings l ON l.id = r.listing_id
-    LEFT JOIN users reviewer ON reviewer.id = r.reviewed_by
-    ORDER BY r.created_at DESC
-  `).all();
-  const investmentOpportunities = db.prepare(`
-    SELECT * FROM investment_opportunities ORDER BY created_at DESC
-  `).all();
-  const investmentOrders = db.prepare(`
-    SELECT o.*, p.title AS opportunityTitle, u.name AS userName, u.email AS userEmail
-    FROM investment_orders o
-    INNER JOIN investment_opportunities p ON p.id = o.opportunity_id
-    INNER JOIN users u ON u.id = o.user_id
-    ORDER BY o.created_at DESC, o.id DESC
-  `).all();
+app.get('/api/admin/dashboard', requireAuth, requireAdmin, asyncHandler(async (_req, res) => {
+  const [
+    listings,
+    users,
+    messages,
+    reports,
+    investmentOpportunities,
+    investmentOrders
+  ] = await Promise.all([
+    authDatabaseAdapter.all(authDatabase, 'SELECT * FROM listings ORDER BY created_at DESC'),
+    authDatabaseAdapter.all(authDatabase, `
+      SELECT id, name, email, role, is_admin, created_at
+      FROM users
+      ORDER BY created_at DESC
+    `),
+    authDatabaseAdapter.all(authDatabase, `
+      SELECT m.*, l.title AS listingTitle
+      FROM messages m
+      LEFT JOIN listings l ON l.id = m.listing_id
+      ORDER BY m.created_at DESC
+    `),
+    authDatabaseAdapter.all(authDatabase, `
+      SELECT r.*, COALESCE(l.title, r.listing_title) AS listingTitle,
+        reviewer.name AS reviewedByName
+      FROM reports r
+      LEFT JOIN listings l ON l.id = r.listing_id
+      LEFT JOIN users reviewer ON reviewer.id = r.reviewed_by
+      ORDER BY r.created_at DESC
+    `),
+    authDatabaseAdapter.all(authDatabase, `
+      SELECT * FROM investment_opportunities ORDER BY created_at DESC
+    `),
+    authDatabaseAdapter.all(authDatabase, `
+      SELECT o.*, p.title AS opportunityTitle, u.name AS userName, u.email AS userEmail
+      FROM investment_orders o
+      INNER JOIN investment_opportunities p ON p.id = o.opportunity_id
+      INNER JOIN users u ON u.id = o.user_id
+      ORDER BY o.created_at DESC, o.id DESC
+    `)
+  ]);
 
   res.json({
     stats: {
@@ -292,7 +416,7 @@ app.get('/api/admin/dashboard', requireAuth, requireAdmin, (req, res) => {
     investmentOpportunities,
     investmentOrders
   });
-});
+}));
 
 app.post('/api/admin/reports/:id/review', requireAuth, requireAdmin, (req, res) => {
   const reportId = Number(req.params.id);
@@ -467,8 +591,8 @@ app.post('/api/messages', requireAuth, asyncHandler(async (req, res) => {
   });
 }));
 
-app.get('/api/messages', requireAuth, (req, res) => {
-  const rows = db.prepare(`
+app.get('/api/messages', requireAuth, asyncHandler(async (req, res) => {
+  const rows = await authDatabaseAdapter.all(authDatabase, `
     SELECT m.id, m.listing_id, m.sender_id, m.sender_name, m.sender_email,
       m.message, m.status, m.created_at,
       l.title AS listing_title, l.owner_id,
@@ -478,7 +602,7 @@ app.get('/api/messages', requireAuth, (req, res) => {
     LEFT JOIN users owner ON owner.id = l.owner_id
     WHERE m.sender_id = ? OR l.owner_id = ?
     ORDER BY m.created_at DESC, m.id DESC
-  `).all(req.user.sub, req.user.sub);
+  `, [req.user.sub, req.user.sub]);
   res.json({
     messages: rows.map((row) => ({
       id: row.id,
@@ -496,7 +620,7 @@ app.get('/api/messages', requireAuth, (req, res) => {
       createdAt: row.created_at
     }))
   });
-});
+}));
 
 app.patch('/api/messages/:id', requireAuth, (req, res) => {
   const messageId = Number(req.params.id);
@@ -596,17 +720,17 @@ app.post('/api/saved-listings/:listingId', requireAuth, (req, res) => {
   res.status(201).json({ saved: true, message: 'Listing saved.' });
 });
 
-app.get('/api/saved-listings', requireAuth, (req, res) => {
-  const rows = db.prepare(`
+app.get('/api/saved-listings', requireAuth, asyncHandler(async (req, res) => {
+  const rows = await authDatabaseAdapter.all(authDatabase, `
     SELECT l.*
     FROM saved_listings s
     INNER JOIN listings l ON l.id = s.listing_id
     WHERE s.user_id = ? AND l.status = 'active'
     ORDER BY s.created_at DESC
-  `).all(req.user.sub);
+  `, [req.user.sub]);
 
   res.json({ listings: rows.map(safeListing) });
-});
+}));
 
 app.use('/api', monetizationRouter);
 app.use('/api', businessRouter);
@@ -635,12 +759,140 @@ app.use((error, _req, res, _next) => {
 });
 
 let server;
+let startupPromise;
+let shutdownPromise;
+let shutdownRequested = false;
+let shutdownStarted = false;
+let synchronousDatabaseClosed = false;
 const onListening = () => {
   const address = server.address();
   const listeningPort = address && typeof address === 'object' ? address.port : port;
   console.log(`Propinet Global API running on http://localhost:${listeningPort}`);
   logNotificationConfiguration();
 };
-server = productionEnvironment
-  ? app.listen(port, onListening)
-  : app.listen(port, process.env.HOST, onListening);
+
+const startServer = async () => {
+  const localPostgresConfigured = Boolean(
+    process.env.LOCAL_POSTGRES_URL
+    || process.env.LOCAL_POSTGRES_DATABASE
+    || process.env.LOCAL_POSTGRES_SCHEMA
+    || process.env.LOCAL_POSTGRES_ENABLED === 'true'
+  );
+  const useAsyncSqlite = !localPostgresConfigured;
+
+  if (useAsyncSqlite) {
+    asyncAuthDatabase = await createAsyncDatabase(databaseEnvironment);
+    authDatabase = asyncAuthDatabase;
+  } else {
+    authDatabase = db;
+  }
+  if (shutdownRequested) {
+    const database = asyncAuthDatabase;
+    asyncAuthDatabase = null;
+    await database?.close();
+    return null;
+  }
+  authServices = createAuth(authDatabase, {
+    deliverPasswordReset: async delivery => {
+      const result = await sendPasswordResetEmail(delivery);
+      if (result.status !== 'sent') console.error('Password reset email was not delivered.');
+    }
+  });
+  authRateLimits = createAuthRateLimits(authDatabase);
+  businessRouter.setSharedDatabase(authDatabase);
+  monetizationRouter.setSharedDatabase(authDatabase);
+
+  server = productionEnvironment
+    ? app.listen(port)
+    : app.listen(port, process.env.HOST);
+  await new Promise((resolve, reject) => {
+    const handleError = error => {
+      server.off('listening', handleListening);
+      reject(error);
+    };
+    const handleListening = () => {
+      server.off('error', handleError);
+      if (!shutdownRequested) onListening();
+      resolve();
+    };
+    server.once('error', handleError);
+    server.once('listening', handleListening);
+  });
+  return server;
+};
+
+const closeServer = () => {
+  shutdownRequested = true;
+  if (shutdownPromise) return shutdownPromise;
+  shutdownPromise = (async () => {
+    const errors = [];
+    if (server?.listening) {
+      await new Promise((resolve, reject) => {
+        server.close(error => error ? reject(error) : resolve());
+      });
+    }
+    await asyncHandler.waitForIdle();
+    if (asyncAuthDatabase) {
+      const database = asyncAuthDatabase;
+      asyncAuthDatabase = null;
+      try {
+        await database.close();
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    if (!synchronousDatabaseClosed) {
+      synchronousDatabaseClosed = true;
+      try {
+        db.close();
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    if (errors.length) {
+      throw new AggregateError(errors, 'Application shutdown failed to close every resource.');
+    }
+  })();
+  return shutdownPromise;
+};
+
+const shutdown = () => {
+  if (shutdownStarted) return;
+  shutdownStarted = true;
+  shutdownRequested = true;
+  const deadline = setTimeout(() => {
+    console.error('Application shutdown exceeded 30 seconds; forcing process exit.');
+    process.exit(1);
+  }, 30000);
+  deadline.unref();
+  const cleanup = startupPromise
+    ? startupPromise.then(() => closeServer(), () => closeServer())
+    : closeServer();
+  cleanup.then(
+    () => clearTimeout(deadline),
+    error => {
+      console.error('Application shutdown failed.', error?.code || error?.name || 'Unknown error');
+      process.exitCode = 1;
+    }
+  );
+};
+
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
+
+startupPromise = (async () => {
+  try {
+    await startServer();
+  } catch (error) {
+    console.error('Application startup failed.', error?.message || error?.code || error?.name || 'Unknown error');
+    process.exitCode = 1;
+    try {
+      await closeServer();
+    } catch (closeError) {
+      console.error(
+        'Application startup cleanup failed.',
+        closeError?.code || closeError?.name || 'Unknown error'
+      );
+    }
+  }
+})();

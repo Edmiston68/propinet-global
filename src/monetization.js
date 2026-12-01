@@ -5,8 +5,13 @@ const { requireAuth, requireAdmin } = require('./auth');
 const { initializeCheckout, paymentConfiguration, verifyWebhook } = require('./payments');
 const asyncHandler = require('./async-handler');
 const { addBillingPeriod } = require('./billing-period');
+const authDatabaseAdapter = require('./auth-database');
 
 const router = express.Router();
+let sharedDatabase = db;
+router.setSharedDatabase = (database) => {
+  sharedDatabase = database;
+};
 const plans = [
   ['free', 'Free', 'all', 0, 0, ['Free registration and basic account', 'Browse and search properties and services', 'Submit listings, enquiries and investment interests']],
   ['property_owner', 'Property Owner', 'property_owner', 3000, 30000, ['Enhanced visibility for active property listings', 'Premium member badge and billing records', 'Optional paid listing promotion']],
@@ -197,27 +202,49 @@ const applySuccessfulPayment = db.transaction((transaction, providerReference) =
   return true;
 });
 
-router.get('/monetization/catalog', (_req, res) => {
+router.get('/monetization/catalog', asyncHandler(async (_req, res) => {
+  const [planRows, settingRows] = await Promise.all([
+    authDatabaseAdapter.all(sharedDatabase, `
+      SELECT plan_key AS key, display_name AS displayName, role, monthly_price AS monthlyPrice,
+        annual_price AS annualPrice, currency, benefits, updated_at AS updatedAt
+      FROM monetization_plans
+      ORDER BY CASE plan_key WHEN 'free' THEN 0 ELSE 1 END, display_name
+    `),
+    authDatabaseAdapter.all(sharedDatabase, `
+      SELECT setting_key, setting_value FROM monetization_settings
+    `)
+  ]);
+  const catalogPlans = planRows.map(plan => ({
+    ...plan,
+    monthlyPrice: Number(plan.monthlyPrice),
+    annualPrice: Number(plan.annualPrice),
+    benefits: JSON.parse(plan.benefits)
+  }));
+  const settings = Object.fromEntries(settingRows.map(({ setting_key: key, setting_value: value }) => [
+    key,
+    Number(value)
+  ]));
   res.json({
-    plans: allPlans(),
-    settings: allSettings(),
+    plans: catalogPlans,
+    settings,
     payments: paymentStatus(),
     freeAccount: {
       registration: 'Free',
       benefits: plans[0].benefits
     }
   });
-});
+}));
 
-router.get('/monetization/advertisements', (_req, res) => {
-  const campaigns = db.prepare(`
+router.get('/monetization/advertisements', asyncHandler(async (_req, res) => {
+  const now = new Date().toISOString();
+  const campaigns = await authDatabaseAdapter.all(sharedDatabase, `
     SELECT id, title, description, image_url AS imageUrl, destination_url AS destinationUrl, placement
     FROM promotional_campaigns
-    WHERE status = 'active' AND datetime(starts_at) <= CURRENT_TIMESTAMP AND datetime(ends_at) > CURRENT_TIMESTAMP
+    WHERE status = 'active' AND datetime(starts_at) <= datetime(?) AND datetime(ends_at) > datetime(?)
     ORDER BY created_at DESC LIMIT 20
-  `).all();
+  `, [now, now]);
   res.json({ campaigns });
-});
+}));
 
 router.post('/monetization/campaigns', requireAuth, (req, res) => {
   const { title, description, imageUrl, destinationUrl, placement } = req.body || {};
@@ -411,14 +438,14 @@ router.post('/monetization/subscriptions/:id/cancel', requireAuth, (req, res) =>
   });
 });
 
-router.get('/monetization/transactions/:id/receipt', requireAuth, (req, res) => {
+router.get('/monetization/transactions/:id/receipt', requireAuth, asyncHandler(async (req, res) => {
   const transactionId = Number(req.params.id);
   if (!validId(transactionId)) return res.status(400).json({ message: 'A valid transaction is required.' });
-  const transaction = db.prepare(`
+  const transaction = await authDatabaseAdapter.get(sharedDatabase, `
     SELECT t.*, u.name AS customer_name, u.email AS customer_email
     FROM billing_transactions t INNER JOIN users u ON u.id = t.user_id
     WHERE t.id = ? AND (t.user_id = ? OR ? = 1)
-  `).get(transactionId, req.user.sub, req.user.isAdmin ? 1 : 0);
+  `, [transactionId, req.user.sub, req.user.isAdmin ? 1 : 0]);
   if (!transaction) return res.status(404).json({ message: 'Transaction not found.' });
   if (transaction.status !== 'paid' || !transaction.receipt_number) {
     return res.status(409).json({ message: 'A receipt is available only after the provider confirms successful payment.' });
@@ -430,17 +457,21 @@ router.get('/monetization/transactions/:id/receipt', requireAuth, (req, res) => 
       customerName: transaction.customer_name,
       customerEmail: transaction.customer_email,
       description: transaction.description,
-      amount: transaction.amount,
+      amount: Number(transaction.amount),
       currency: transaction.currency,
       paidAt: transaction.paid_at,
       provider: transaction.provider
     }
   });
-});
+}));
 
 router.post('/monetization/webhooks/:provider', (req, res) => {
   const { provider } = req.params;
-  if (!['paystack', 'stripe'].includes(provider) || provider !== paymentConfiguration().provider) {
+  const payments = paymentConfiguration();
+  if (!payments.enabled) {
+    return res.status(503).json({ message: 'Payments are disabled for this environment.' });
+  }
+  if (!['paystack', 'stripe'].includes(provider) || provider !== payments.provider) {
     return res.status(404).json({ message: 'Payment provider webhook is not configured.' });
   }
   let event;
@@ -474,52 +505,92 @@ router.post('/monetization/webhooks/:provider', (req, res) => {
   }
 });
 
-router.get('/admin/monetization', requireAuth, requireAdmin, (_req, res) => {
-  const subscriptions = db.prepare(`
-    SELECT s.*, p.display_name AS plan_name, u.name AS user_name, u.email AS user_email,
-      t.reference AS transaction_reference
-    FROM subscriptions s
-    JOIN monetization_plans p ON p.plan_key = s.plan_key
-    JOIN users u ON u.id = s.user_id
-    JOIN billing_transactions t ON t.id = s.transaction_id
-    ORDER BY s.created_at DESC LIMIT 500
-  `).all();
-  const advertisements = db.prepare(`
-    SELECT a.*, l.title AS listing_title, u.name AS user_name, u.email AS user_email,
-      t.amount, t.currency, t.status AS payment_status, t.reference
-    FROM ad_campaigns a
-    JOIN listings l ON l.id = a.listing_id
-    JOIN users u ON u.id = a.user_id
-    JOIN billing_transactions t ON t.id = a.transaction_id
-    ORDER BY a.created_at DESC LIMIT 500
-  `).all();
-  const promotionalCampaigns = db.prepare(`
-    SELECT c.*, u.name AS user_name, u.email AS user_email,
-      t.amount, t.currency, t.status AS payment_status, t.reference
-    FROM promotional_campaigns c
-    JOIN users u ON u.id = c.user_id
-    LEFT JOIN billing_transactions t ON t.id = c.transaction_id
-    ORDER BY c.created_at DESC LIMIT 500
-  `).all();
-  const serviceBookings = db.prepare(`
-    SELECT r.id, r.completed_at, r.requester_id, l.title AS service_title,
-      l.owner_id AS provider_id, provider.name AS provider_name, provider.email AS provider_email,
-      requester.name AS requester_name
-    FROM cleaning_service_requests r
-    JOIN listings l ON l.id = r.listing_id
-    JOIN users provider ON provider.id = l.owner_id
-    JOIN users requester ON requester.id = r.requester_id
-    WHERE r.status = 'completed' AND r.completed_at IS NOT NULL
-    ORDER BY r.completed_at DESC LIMIT 500
-  `).all();
-  const transactions = db.prepare(`
-    SELECT t.*, u.name AS user_name, u.email AS user_email
-    FROM billing_transactions t JOIN users u ON u.id = t.user_id
-    ORDER BY t.created_at DESC LIMIT 500
-  `).all();
+router.get('/admin/monetization', requireAuth, requireAdmin, asyncHandler(async (_req, res) => {
+  const [
+    planRows,
+    settingRows,
+    subscriptions,
+    advertisements,
+    promotionalCampaigns,
+    serviceBookings,
+    transactions,
+    revenue,
+    revenueByType
+  ] = await Promise.all([
+    authDatabaseAdapter.all(sharedDatabase, `
+      SELECT plan_key AS key, display_name AS displayName, role, monthly_price AS monthlyPrice,
+        annual_price AS annualPrice, currency, benefits, updated_at AS updatedAt
+      FROM monetization_plans
+      ORDER BY CASE plan_key WHEN 'free' THEN 0 ELSE 1 END, display_name
+    `),
+    authDatabaseAdapter.all(sharedDatabase, `
+      SELECT setting_key, setting_value FROM monetization_settings
+    `),
+    authDatabaseAdapter.all(sharedDatabase, `
+      SELECT s.*, p.display_name AS plan_name, u.name AS user_name, u.email AS user_email,
+        t.reference AS transaction_reference
+      FROM subscriptions s
+      JOIN monetization_plans p ON p.plan_key = s.plan_key
+      JOIN users u ON u.id = s.user_id
+      JOIN billing_transactions t ON t.id = s.transaction_id
+      ORDER BY s.created_at DESC LIMIT 500
+    `),
+    authDatabaseAdapter.all(sharedDatabase, `
+      SELECT a.*, l.title AS listing_title, u.name AS user_name, u.email AS user_email,
+        t.amount, t.currency, t.status AS payment_status, t.reference
+      FROM ad_campaigns a
+      JOIN listings l ON l.id = a.listing_id
+      JOIN users u ON u.id = a.user_id
+      JOIN billing_transactions t ON t.id = a.transaction_id
+      ORDER BY a.created_at DESC LIMIT 500
+    `),
+    authDatabaseAdapter.all(sharedDatabase, `
+      SELECT c.*, u.name AS user_name, u.email AS user_email,
+        t.amount, t.currency, t.status AS payment_status, t.reference
+      FROM promotional_campaigns c
+      JOIN users u ON u.id = c.user_id
+      LEFT JOIN billing_transactions t ON t.id = c.transaction_id
+      ORDER BY c.created_at DESC LIMIT 500
+    `),
+    authDatabaseAdapter.all(sharedDatabase, `
+      SELECT r.id, r.completed_at, r.requester_id, l.title AS service_title,
+        l.owner_id AS provider_id, provider.name AS provider_name, provider.email AS provider_email,
+        requester.name AS requester_name
+      FROM cleaning_service_requests r
+      JOIN listings l ON l.id = r.listing_id
+      JOIN users provider ON provider.id = l.owner_id
+      JOIN users requester ON requester.id = r.requester_id
+      WHERE r.status = 'completed' AND r.completed_at IS NOT NULL
+      ORDER BY r.completed_at DESC LIMIT 500
+    `),
+    authDatabaseAdapter.all(sharedDatabase, `
+      SELECT t.*, u.name AS user_name, u.email AS user_email
+      FROM billing_transactions t JOIN users u ON u.id = t.user_id
+      ORDER BY t.created_at DESC LIMIT 500
+    `),
+    authDatabaseAdapter.all(sharedDatabase, `
+      SELECT currency, SUM(amount) AS gross, COUNT(*) AS transactions
+      FROM billing_transactions WHERE status = 'paid' GROUP BY currency
+    `),
+    authDatabaseAdapter.all(sharedDatabase, `
+      SELECT type, currency, SUM(amount) AS gross, COUNT(*) AS transactions
+      FROM billing_transactions WHERE status = 'paid'
+      GROUP BY type, currency ORDER BY currency, type
+    `)
+  ]);
+  const catalogPlans = planRows.map(plan => ({
+    ...plan,
+    monthlyPrice: Number(plan.monthlyPrice),
+    annualPrice: Number(plan.annualPrice),
+    benefits: JSON.parse(plan.benefits)
+  }));
+  const settings = Object.fromEntries(settingRows.map(({ setting_key: key, setting_value: value }) => [
+    key,
+    Number(value)
+  ]));
   res.json({
-    plans: allPlans(),
-    settings: allSettings(),
+    plans: catalogPlans,
+    settings,
     payments: paymentStatus(),
     subscriptions,
     advertisements,
@@ -530,17 +601,10 @@ router.get('/admin/monetization', requireAuth, requireAdmin, (_req, res) => {
       userName: transactions[index].user_name,
       userEmail: transactions[index].user_email
     })),
-    revenue: db.prepare(`
-      SELECT currency, SUM(amount) AS gross, COUNT(*) AS transactions
-      FROM billing_transactions WHERE status = 'paid' GROUP BY currency
-    `).all(),
-    revenueByType: db.prepare(`
-      SELECT type, currency, SUM(amount) AS gross, COUNT(*) AS transactions
-      FROM billing_transactions WHERE status = 'paid'
-      GROUP BY type, currency ORDER BY currency, type
-    `).all()
+    revenue,
+    revenueByType
   });
-});
+}));
 
 router.put('/admin/monetization/config', requireAuth, requireAdmin, (req, res) => {
   const { plans: planUpdates, settings } = req.body || {};

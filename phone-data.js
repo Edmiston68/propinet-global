@@ -4,8 +4,9 @@
     const hasInternationalPrefix = input.startsWith("+") || input.startsWith("00");
     let digits = input.replace(/\D/g, "");
 
-    if (digits.startsWith("00")) digits = digits.slice(2);
-    else if (!hasInternationalPrefix && String(countryCode).toUpperCase() === "NG" && /^0\d{10}$/.test(digits)) {
+    if (digits.startsWith("00")) {
+      digits = digits.slice(2);
+    } else if (!hasInternationalPrefix && String(countryCode).toUpperCase() === "NG" && /^0\d{10}$/.test(digits)) {
       digits = `234${digits.slice(1)}`;
     } else if (!hasInternationalPrefix && (
       String(countryCode).toUpperCase() !== "NG" || !digits.startsWith("234")

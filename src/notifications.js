@@ -59,7 +59,7 @@ const disabledResult = (channel) => ({
 
 const skippedResult = (channel, reason) => ({ channel, status: 'skipped', reason });
 
-const deliverEmail = async ({ to, subject, text }) => {
+const deliverEmail = async ({ to, subject, text, sensitive = false }) => {
   const config = getNotificationConfig();
   if (!config.emailConfigured) return disabledResult('email');
   if (!to.length) return skippedResult('email', 'no_recipient');
@@ -78,7 +78,7 @@ const deliverEmail = async ({ to, subject, text }) => {
     if (!response.ok) throw new Error(`Resend returned HTTP ${response.status}.`);
     return { channel: 'email', status: 'sent' };
   } catch (error) {
-    console.error('Email notification delivery failed.', error.message);
+    console.error('Email notification delivery failed.', sensitive ? 'Provider request failed.' : error.message);
     return { channel: 'email', status: 'failed', reason: 'provider_request_failed' };
   }
 };
@@ -179,6 +179,32 @@ const sendUserEmailNotification = async ({ email, subject, text }) => deliverEma
   text
 });
 
+const sendPasswordResetEmail = async ({ email, token }) => {
+  if (!getNotificationConfig().emailConfigured) return disabledResult('email');
+  let url;
+  try {
+    url = new URL(readValue('PUBLIC_SITE_URL'));
+  } catch {
+    console.error('Password reset delivery requires a valid PUBLIC_SITE_URL.');
+    return skippedResult('email', 'site_url_not_configured');
+  }
+  const localHttp = !isProductionEnvironment(process.env)
+    && url.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(url.hostname);
+  if ((url.protocol !== 'https:' && !localHttp) || url.username || url.password
+    || url.pathname !== '/' || url.search || url.hash) {
+    console.error('Password reset delivery requires a valid PUBLIC_SITE_URL origin.');
+    return skippedResult('email', 'site_url_not_configured');
+  }
+  if (!/^[a-f0-9]{64}$/.test(token)) throw new TypeError('Invalid password reset token.');
+  const link = `${url.origin}/#reset=${token}`;
+  return deliverEmail({
+    to: [email],
+    subject: 'Reset your PROPINET GLOBAL password',
+    text: `To reset your password, open this link within 30 minutes:\n\n${link}\n\nIf you did not request this, you can ignore this message.`,
+    sensitive: true
+  });
+};
+
 const notificationSummary = (successMessage, notifications) => {
   const issues = notifications.filter((notification) => notification.status !== 'sent');
   if (!issues.length) return successMessage;
@@ -218,5 +244,6 @@ module.exports = {
   notificationSummary,
   sendAdminEmailNotification,
   sendEnquiryNotifications,
+  sendPasswordResetEmail,
   sendUserEmailNotification
 };

@@ -1,4 +1,6 @@
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const { test } = require('node:test');
 const { normalizeWhatsAppNumber, whatsappUrl } = require('../phone-data');
 
@@ -29,4 +31,19 @@ test('WhatsApp links use validated phone numbers and never target sample listing
   );
   assert.equal(whatsappUrl({ ...listing, sample: true }), '');
   assert.equal(whatsappUrl({ ...listing, contact: 'not a number' }), '');
+});
+
+test('browser app binds the contact helper loaded by the page', () => {
+  const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
+  const appSource = fs.readFileSync(path.join(__dirname, '..', 'app.js'), 'utf8');
+  assert.ok(indexHtml.indexOf('src="phone-data.js"') < indexHtml.indexOf('src="app.js"'));
+  assert.match(appSource, /const PHONE_DATA = window\.PROPINET_CONTACT_DATA;/);
+});
+
+test('browser search includes backend-supported builders, engineers, mechanics, and technicians', () => {
+  const appSource = fs.readFileSync(path.join(__dirname, '..', 'app.js'), 'utf8');
+  assert.match(appSource, /develop: \{ types: \["development", "builders", "engineer"\]/);
+  assert.match(appSource, /marketplace: \{ types: \["vehicle", "machinery", "mechanic", "technician"\]/);
+  assert.match(appSource, /engineer: "Engineer \/ architect"/);
+  assert.match(appSource, /technician: "Mechanic \/ technician"/);
 });

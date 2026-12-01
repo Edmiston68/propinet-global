@@ -1,0 +1,75 @@
+# STAGING PREPARATION ONLY.
+#
+# This file is intentionally non-deployable:
+# - the Render plan and region placeholders must be approved and replaced;
+# - the service branch placeholder must reference an approved reviewed branch;
+# - every secret is prompted in the Render dashboard instead of stored here;
+# - automatic deploys are disabled.
+#
+# Do not connect this Blueprint to a production account, custom domain, or
+# production environment. No paid service is created by adding this file.
+
+previews:
+  generation: "off"
+
+services:
+  - type: web
+    name: propinet-global-api-staging
+    runtime: docker
+    plan: "__APPROVED_RENDER_PLAN__"
+    region: "__APPROVED_RENDER_REGION__"
+    branch: "__APPROVED_REVIEWED_BRANCH__"
+    autoDeployTrigger: "off"
+    numInstances: 1
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/ready
+    disk:
+      name: propinet-staging-sqlite
+      mountPath: /app/data
+      sizeGB: 1
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_BACKEND
+        value: sqlite
+      - key: DATABASE_PATH
+        value: /app/data/propinet.db
+      - key: BACKUP_DIR
+        value: /app/data/backups
+      - key: AUTHENTICATION_ENABLED
+        value: "false"
+      - key: MARKETPLACE_ENABLED
+        value: "false"
+      - key: ENQUIRIES_ENABLED
+        value: "false"
+      - key: PAYMENTS_ENABLED
+        value: "false"
+      - key: PAYMENTS_COMPLIANCE_APPROVED
+        value: "false"
+      - key: PAYMENTS_VERIFICATION_TESTED
+        value: "false"
+      - key: INVESTMENT_FEES_COMPLIANCE_APPROVED
+        value: "false"
+      - key: JWT_SECRET
+        sync: false
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: CORS_ORIGIN
+        sync: false
+      - key: PUBLIC_SITE_URL
+        sync: false
+      - key: TRUST_PROXY
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: EMAIL_FROM
+        sync: false
+      - key: TWILIO_ACCOUNT_SID
+        sync: false
+      - key: TWILIO_AUTH_TOKEN
+        sync: false
+      - key: TWILIO_FROM_NUMBER
+        sync: false
