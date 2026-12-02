@@ -73,8 +73,10 @@ test('PostgreSQL password reset is expiring, single-use, atomic and revokes sess
 
   const authPath = require.resolve('../src/auth');
   const originalLoad = Module._load;
+  const originalJwtSecret = process.env.JWT_SECRET;
   let createAuth;
   try {
+    process.env.JWT_SECRET = randomBytes(32).toString('hex');
     Module._load = function(request, parent, isMain) {
       if (request === './db' && parent?.filename === authPath) return {};
       return originalLoad.call(this, request, parent, isMain);
@@ -82,6 +84,8 @@ test('PostgreSQL password reset is expiring, single-use, atomic and revokes sess
     ({ createAuth } = require(authPath));
   } finally {
     Module._load = originalLoad;
+    if (originalJwtSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = originalJwtSecret;
   }
   const deliveries = [];
   const auth = createAuth(database, { deliverPasswordReset: async delivery => deliveries.push(delivery) });
