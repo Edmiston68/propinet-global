@@ -135,10 +135,10 @@ const validateAdminBootstrapEnvironment = (environment = process.env) => {
       || adminPassword === 'Admin@1234'
       || /^replace-with-/i.test(adminPassword)
       || adminPassword.trim().length < 12
-      || Buffer.byteLength(adminPassword, 'utf8') > 72
+      || Buffer.byteLength(adminPassword, 'utf8') > 1024
       || isRepeatedSecret(adminPassword)
     ) {
-      throw new Error('Non-development environments require ADMIN_EMAIL to be valid and an ADMIN_PASSWORD of at least 12 characters and at most 72 UTF-8 bytes that is not the development default, a placeholder, or a repeated value.');
+      throw new Error('Non-development environments require ADMIN_EMAIL to be valid and an ADMIN_PASSWORD of at least 12 characters and at most 1024 UTF-8 bytes that is not the development default, a placeholder, or a repeated value.');
     }
   }
   return production;

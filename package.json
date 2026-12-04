@@ -32,6 +32,7 @@
   },
   "homepage": "https://github.com/Edmiston68/propinet-global#readme",
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1184.0",
     "bcryptjs": "^2.4.3",
     "better-sqlite3": "^11.7.0",
     "cors": "^2.8.5",

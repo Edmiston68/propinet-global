@@ -6,6 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { once } = require('node:events');
 const { test } = require('node:test');
+const jwt = require('jsonwebtoken');
 
 const startApi = async (directory, environment, { demoteAdminAfterAuthentication = false } = {}) => {
   const serverScript = demoteAdminAfterAuthentication ? `
@@ -215,6 +216,7 @@ test('production disables the reused default administrator credentials', async t
   });
 
   seedDefaultAdmin(directory);
+  const oldToken = jwt.sign({ sub: 1, authTokenVersion: 0 }, productionConfig.JWT_SECRET);
   server = await startApi(directory, productionConfig);
 
   const allowed = await fetch(`${server.baseUrl}/api/health`, {
@@ -233,6 +235,22 @@ test('production disables the reused default administrator credentials', async t
     200
   );
   assert.equal((await login(server.baseUrl, 'admin@propinet.global', 'Admin@1234')).response.status, 401);
+  assert.equal((await fetch(`${server.baseUrl}/api/auth/me`, {
+    headers: { Authorization: `Bearer ${oldToken}` }
+  })).status, 401);
+});
+
+test('new administrator authenticates with the complete long UTF-8 password', async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'propinet-admin-long-password-'));
+  let server;
+  t.after(async () => {
+    await stopApi(server);
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  const password = `${'密'.repeat(30)}x`;
+  server = await startApi(directory, { ...productionConfig, ADMIN_PASSWORD: password });
+  assert.equal((await login(server.baseUrl, productionConfig.ADMIN_EMAIL, password)).response.status, 200);
+  assert.equal((await login(server.baseUrl, productionConfig.ADMIN_EMAIL, `${password}suffix`)).response.status, 401);
 });
 
 test('production rotates a reused default administrator password when retaining its email', async t => {
@@ -244,6 +262,7 @@ test('production rotates a reused default administrator password when retaining 
   });
 
   seedDefaultAdmin(directory);
+  const oldToken = jwt.sign({ sub: 1, authTokenVersion: 0 }, productionConfig.JWT_SECRET);
   server = await startApi(directory, {
     ...productionConfig,
     ADMIN_EMAIL: 'admin@propinet.global'
@@ -257,6 +276,9 @@ test('production rotates a reused default administrator password when retaining 
     (await login(server.baseUrl, 'admin@propinet.global', productionConfig.ADMIN_PASSWORD)).response.status,
     200
   );
+  assert.equal((await fetch(`${server.baseUrl}/api/auth/me`, {
+    headers: { Authorization: `Bearer ${oldToken}` }
+  })).status, 401);
 });
 
 test('refuses to remove the last administrator after a concurrent demotion', async t => {

@@ -11,5 +11,16 @@ data/*.db-wal
 data/*.db-journal
 *.backup-*
 .propinet-sqlite-backup-*.partial*
+.propinet-sqlite-restore-*.partial*
+.propinet-sqlite-decrypt-*.partial*
+.propinet-backup-job.lock
+*.backup-scheduler-lock
+.propinet-backup-status-*.partial
+.propinet-maintenance-*.sqlite*
+.propinet-preserved-*/
+*.maintenance-lock
+*.maintenance-operation
+*.maintenance-incomplete
+.propinet-encrypted-export-*.partial*
 .*.????????T??????*Z-*-*.partial*
 *.sqlite

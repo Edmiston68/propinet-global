@@ -43,12 +43,35 @@ const allDeploymentMarkers = [
   { DIGITALOCEAN_APP_PLATFORM: 'true' }
 ];
 
+test('staging blueprint preserves the single-instance and deployment authorization safeguards', () => {
+  const blueprint = fs.readFileSync(path.join(__dirname, '..', 'deployment', 'render.staging.template.yaml'), 'utf8');
+  for (const setting of [
+    /^    plan: "0\.5c-512mb"$/m,
+    /^    region: frankfurt$/m,
+    /^    branch: "release\/staging-2026-12-01"$/m,
+    /^    autoDeployTrigger: "off"$/m,
+    /^    numInstances: 1$/m,
+    /^    dockerfilePath: \.\/Dockerfile$/m,
+    /^    dockerContext: \.$/m,
+    /^    healthCheckPath: \/api\/ready$/m,
+    /^      mountPath: \/app\/data$/m,
+    /^      sizeGB: 1$/m
+  ]) assert.match(blueprint, setting);
+  assert.match(blueprint, /Gate 11 is closed/);
+  for (const key of ['AUTHENTICATION_ENABLED', 'MARKETPLACE_ENABLED', 'ENQUIRIES_ENABLED', 'PAYMENTS_ENABLED', 'PAYMENTS_COMPLIANCE_APPROVED', 'PAYMENTS_VERIFICATION_TESTED', 'INVESTMENT_FEES_COMPLIANCE_APPROVED']) {
+    assert.match(blueprint, new RegExp(`- key: ${key}\\n\\s+value: "false"`));
+  }
+  assert.doesNotMatch(blueprint, /^\s*(rootDir|databases|scaling|domains):/m);
+});
+
 test('Docker runtime source files can load authentication', t => {
   const root = path.resolve(__dirname, '..');
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'propinet-docker-sources-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   fs.mkdirSync(path.join(directory, 'src'));
   const dockerfile = fs.readFileSync(path.join(root, 'Dockerfile'), 'utf8');
+  assert.match(dockerfile, /^ENV NODE_ENV=production$/m);
+  assert.match(dockerfile, /^CMD \["node", "server\.js"\]$/m);
   const copy = dockerfile.split('\n').find(line => line.startsWith('COPY --chown=node:node src/'));
   assert.ok(copy, 'Dockerfile must explicitly copy runtime source files');
   for (const source of copy.match(/src\/[\w.-]+\.js/g) || []) {
@@ -99,7 +122,7 @@ test('production startup rejects insecure security configuration before opening 
     [{ JWT_SECRET: 'x'.repeat(32) }, /JWT_SECRET/],
     [{ CORS_ORIGIN: 'https://localhost' }, /CORS_ORIGIN/],
     [{ ADMIN_PASSWORD: ' '.repeat(12) }, /ADMIN_PASSWORD/],
-    [{ ADMIN_PASSWORD: 'a'.repeat(73) }, /ADMIN_PASSWORD/],
+    [{ ADMIN_PASSWORD: `${'a'.repeat(1024)}b` }, /ADMIN_PASSWORD/],
     [{ TRUST_PROXY: 'true' }, /TRUST_PROXY/]
   ]) {
     const result = spawnSync(process.execPath, ['server.js'], {
@@ -348,7 +371,7 @@ describe('JWT Secret Validation', () => {
 });
 
 describe('Admin Bootstrap Validation', () => {
-  test('production rejects invalid administrator emails and unsafe bcrypt passwords', () => {
+  test('production rejects invalid administrator emails and unsafe passwords', () => {
     const valid = {
       NODE_ENV: 'production',
       ADMIN_EMAIL: 'secure-admin@example.com',
@@ -357,10 +380,12 @@ describe('Admin Bootstrap Validation', () => {
     for (const email of ['not-an-email', 'admin@', 'admin @example.com']) {
       assert.throws(() => validateAdminBootstrapEnvironment({ ...valid, ADMIN_EMAIL: email }), /ADMIN_EMAIL/);
     }
-    for (const password of [' '.repeat(12), 'x'.repeat(12), 'abc'.repeat(4), 'a'.repeat(73), 'é'.repeat(37)]) {
+    for (const password of [' '.repeat(12), 'x'.repeat(12), 'abc'.repeat(4), `${'a'.repeat(1024)}b`, `${'é'.repeat(512)}x`]) {
       assert.throws(() => validateAdminBootstrapEnvironment({ ...valid, ADMIN_PASSWORD: password }), /ADMIN_PASSWORD/);
     }
     assert.equal(validateAdminBootstrapEnvironment({ ...valid, ADMIN_PASSWORD: `${'a'.repeat(71)}b` }), true);
+    assert.equal(validateAdminBootstrapEnvironment({ ...valid, ADMIN_PASSWORD: `${'é'.repeat(37)}x` }), true);
+    assert.equal(validateAdminBootstrapEnvironment({ ...valid, ADMIN_PASSWORD: `${'é'.repeat(511)}xy` }), true);
     assert.equal(validateAdminBootstrapEnvironment({ NODE_ENV: 'development', ADMIN_PASSWORD: 'x'.repeat(73) }), false);
   });
 

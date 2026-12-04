@@ -173,10 +173,11 @@ const sendAdminEmailNotification = async ({ subject, text }) => {
   });
 };
 
-const sendUserEmailNotification = async ({ email, subject, text }) => deliverEmail({
+const sendUserEmailNotification = async ({ email, subject, text, sensitive = false }) => deliverEmail({
   to: String(email || '').trim() ? [String(email).trim()] : [],
   subject,
-  text
+  text,
+  sensitive
 });
 
 const sendPasswordResetEmail = async ({ email, token }) => {

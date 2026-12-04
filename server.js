@@ -764,6 +764,58 @@ let shutdownPromise;
 let shutdownRequested = false;
 let shutdownStarted = false;
 let synchronousDatabaseClosed = false;
+let backupScheduler;
+const stagingBackupConfiguration = () => {
+  const enabled = process.env.STAGING_BACKUP_ENABLED;
+  if (!enabled || enabled === 'false') return null;
+  if (enabled !== 'true' || process.env.DATABASE_BACKEND !== 'sqlite' || !process.env.DATABASE_PATH) {
+    throw new Error('Staging backup requires explicit SQLite configuration.');
+  }
+  const recipient = process.env.BACKUP_AGE_RECIPIENT;
+  const alertCommand = process.env.BACKUP_ALERT_COMMAND;
+  if (!recipient || !/^age1\S+$/.test(recipient) || !alertCommand || !path.isAbsolute(alertCommand)) {
+    throw new Error('Staging backup requires an age public recipient and an absolute alert adapter path.');
+  }
+  if (alertCommand === path.join(__dirname, 'scripts', 'backup-alert.js')
+    && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(process.env.BACKUP_ALERT_EMAIL || '').trim())) {
+    throw new Error('Staging backup requires a valid recovery alert email.');
+  }
+  require('node:fs').accessSync(alertCommand, require('node:fs').constants.X_OK);
+  const ageCheck = require('node:child_process').spawnSync('age', ['-r', recipient], {
+    input: Buffer.alloc(0),
+    timeout: 10000,
+    maxBuffer: 4096
+  });
+  if (ageCheck.error || ageCheck.status !== 0) {
+    throw new Error('Staging backup requires a working age executable and valid public recipient.');
+  }
+  require('./scripts/transfer-r2-backup').createAdapter();
+  const fs = require('node:fs');
+  const dataDirectory = fs.realpathSync(path.dirname(process.env.DATABASE_PATH));
+  const backupDirectory = path.join(dataDirectory, 'backups');
+  const exportDirectory = path.join(dataDirectory, 'encrypted-backups');
+  for (const directory of [backupDirectory, exportDirectory]) {
+    fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const stat = fs.lstatSync(directory);
+    if (!stat.isDirectory() || stat.isSymbolicLink() || (stat.mode & 0o077) !== 0
+      || (typeof process.getuid === 'function' && stat.uid !== process.getuid())) {
+      throw new Error('Staging backup directories must be private and owned by the service user.');
+    }
+  }
+  return {
+    options: {
+      source: process.env.DATABASE_PATH,
+      destDir: backupDirectory,
+      exportDir: exportDirectory,
+      recipient,
+      transferCommand: path.join(__dirname, 'scripts', 'transfer-r2-backup.js')
+    },
+    intervalSeconds: 43200,
+    alertCommand,
+    statusFile: path.join(backupDirectory, 'status.json'),
+    onFatal: () => { process.exitCode = 1; shutdown(); }
+  };
+};
 const onListening = () => {
   const address = server.address();
   const listeningPort = address && typeof address === 'object' ? address.port : port;
@@ -801,6 +853,7 @@ const startServer = async () => {
   authRateLimits = createAuthRateLimits(authDatabase);
   businessRouter.setSharedDatabase(authDatabase);
   monetizationRouter.setSharedDatabase(authDatabase);
+  const backupConfig = stagingBackupConfiguration();
 
   server = productionEnvironment
     ? app.listen(port)
@@ -818,6 +871,9 @@ const startServer = async () => {
     server.once('error', handleError);
     server.once('listening', handleListening);
   });
+  if (backupConfig && !shutdownRequested) {
+    backupScheduler = require('./scripts/schedule-sqlite-backup').startScheduler(backupConfig);
+  }
   return server;
 };
 
@@ -832,6 +888,15 @@ const closeServer = () => {
       });
     }
     await asyncHandler.waitForIdle();
+    if (backupScheduler) {
+      try {
+        if (!await backupScheduler.stop()) {
+          errors.push(new Error('Last backup cycle failed.'));
+        }
+      } catch (error) {
+        errors.push(error);
+      }
+    }
     if (asyncAuthDatabase) {
       const database = asyncAuthDatabase;
       asyncAuthDatabase = null;

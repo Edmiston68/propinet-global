@@ -1,5 +1,75 @@
 # PROPINET GLOBAL Security Review
 
+## Release candidate verification (4 December 2026)
+
+The local candidate passed 352 tests on each of Node 22 and 24, with no
+failures or skips, using isolated PostgreSQL and `age` tools. An image build,
+offline synthetic encrypted restore, and Docker-volume persistence check also
+passed. The R2 test used mock storage; real off-site access, separately held
+keys, independent recovery, alert delivery and monitoring remain unverified.
+
+The pre-commit index scan flagged the CI PostgreSQL connection string in
+`.github/workflows/ci.yml`. Review confirmed that its `ci-only` password and
+loopback test database were already present in the passing baseline and are
+used only by the disposable CI database. No other recognized artifacts or
+credentials were flagged. The scanner is not a guarantee that all sensitive
+data has been found.
+
+## Release-staging security gap assessment (3 December 2026)
+
+**Later local evidence:** The
+[staging preparation record](./STAGING-RENDER-PREPARATION.md#local-encrypted-recovery-evidence)
+reports that the five `age`-dependent tests listed below subsequently passed
+with synthetic data and mock R2. The assessment below describes the earlier
+test run, not the later result. Independent recovery, real off-volume storage,
+key custody, alerts and RPO/RTO remain unverified; this evidence does not
+remove the staging recovery blocker.
+
+This addendum covers the then-uncommitted `release/staging-2026-12-01`
+worktree as of 3 December, not the historical review below or a deployed revision.
+That assessment permitted no production access, deployment or external service changes.
+Classifications below state the conditions under which a release is blocked;
+they do not authorize any release action. No critical blocker was confirmed
+in the bounded source review; this is not a penetration test.
+
+| Finding | Classification | Evidence, risk and required disposition |
+| --- | --- | --- |
+| Legacy bcrypt prefix collisions | Production blocker | Legacy bcrypt verification deliberately preserves the first 72 UTF-8 bytes, including a partial multibyte character. Anyone knowing the effective prefix can authenticate and change the password; the original suffix cannot be recovered or verified. The current tests demonstrate this, including an administrator account. Before exposing affected real accounts, establish an owner-approved risk and verified-email reset plan without silently migrating credentials; prioritize administrators and suspected compromise. Synthetic-only SQLite staging does not require customer data. |
+| Default administrator exception | Production blocker | Startup automatically rotates the known development-default password, or demotes and locks that default administrator when a different administrator is configured. The updated safeguard recognizes bcrypt and scrypt hashes and increments the token version; unchanged legitimate administrator hashes are preserved. This intentional exception conflicts with a literal no-automatic-password-change policy and needs explicit owner/security approval or a separately reviewed policy-compatible design before production use. Avoid carrying default credentials into staging. |
+| Optional, bypassable Git hook | Staging blocker | The installer is opt-in and refuses to overwrite an existing hook; `--no-verify` or a different hook configuration can bypass it. The checked-in CI workflow runs tests but does not invoke the index scanner on the release index. Before any release commit or promotion, require an independently enforced artifact check or an explicitly controlled, recorded index scan and review; CI after a push cannot prevent data entering that push or Git history. Do not rely on `.gitignore` alone. |
+| Renamed or disguised backup artifacts | Acceptable documented limitation | The scanner checks index blobs for SQLite, WAL and rollback-journal signatures, known names and associated sidecars, including custom directories and recognized partials. It cannot reliably identify encrypted/compressed or headerless/truncated copies with arbitrary names, standalone renamed SHM files, unindexed working files or historical blobs. Keep backups outside repositories, inventory custom paths and review changes independently; a clean scan is not proof of absence. Existing tests do not establish an unchanged, previously committed backup fixture. |
+| Encrypted recovery evidence | Staging blocker | Five current local tests requiring `age` and `age-keygen` were skipped; the remaining synthetic backup tests do not verify real encryption, transfer and recovery on this worktree. Before relying on persistent staging recovery, run the five on isolated synthetic data with those tools and record an end-to-end encrypted backup, checksum, download, restore and recovery rehearsal. Actual off-volume storage, key custody, access after shutdown and alerts remain operationally unverified. Earlier image-rehearsal records are historical evidence, not proof for these uncommitted changes. |
+| PostgreSQL integration evidence | Acceptable documented limitation | Four current local tests were skipped without an isolated loopback PostgreSQL database. PostgreSQL is excluded from this SQLite staging phase and production application startup currently rejects it. A future PostgreSQL-enabled release is blocked until the tests run against an isolated disposable database and the applicable schema and application integration are verified; the CI workflow specifies a PostgreSQL service, but no current CI result for these uncommitted changes was inspected. |
+| Reset delivery and rate limits | Production blocker | Reset tokens use 32 random bytes, SHA-256 token hashes, a 30-minute expiry and a token-version-guarded update; reset, change and logout invalidate sessions. The request response is generic and request/confirmation limits are IP-based or account-and-IP-based, not a distributed account-wide limit. Delivery is injected and the local API test mocks the provider. Before enabling reset for real users, verify the trusted public origin, controlled provider delivery, monitoring and rate-limit/proxy topology under separate authorization; a generic response does not prove delivery. |
+| Backup integrity and recovery | Staging blocker | SQLite online snapshots include WAL data, run integrity and foreign-key checks and have checksums; restore refuses an existing target and sidecars. Checksums only detect changes when the expected digest is independently protected and compared; they do not prove authenticity, off-volume availability, or recoverability. Before relying on persistent staging data, verify encrypted off-volume copies, key custody, recovery access, restore and alerts on synthetic data under separate authorization. |
+
+### Current local test evidence
+
+The immediately preceding local `npm test` run, with inherited service
+credentials removed, reported **336 passed, 0 failed, 9 skipped** (345 total).
+JavaScript syntax checks and `git diff --check` passed. The index scanner
+reported no recognized artifacts in the staging Git index; it did not inspect
+unindexed files or history. No test or external provider was contacted during
+this documentation assessment.
+
+The nine skipped tests are:
+
+1. PostgreSQL token-version schema migration.
+2. PostgreSQL schema initialization and circular foreign keys on reopen.
+3. Local PostgreSQL API parity.
+4. PostgreSQL password reset, concurrent single use and session revocation.
+5. Real `age` export and decryption of a verified SQLite backup.
+6. Scheduled encrypted backup, decryption and checksum-verified restore.
+7. Encrypted transfer and readback with failure preservation.
+8. Rehearsal rejection of an incompatible restored application schema.
+9. R2-adapter backup job readback and failed-upload preservation with `age`.
+
+The R2 adapter tests use synthetic/mock storage; even a passing local test is
+not proof of access to or durability of a real remote destination. Running
+the PostgreSQL tests requires an explicitly isolated loopback test database;
+do not use production or customer data. This assessment did not install tools,
+create databases, or access provider accounts.
+
 **Historical report:** findings and test results are a snapshot of the review,
 not evidence that the current worktree or production deployment is verified.
 

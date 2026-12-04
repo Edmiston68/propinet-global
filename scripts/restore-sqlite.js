@@ -2,13 +2,14 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
-const { BackupError, verifyDatabase } = require('./backup-sqlite');
+const { BackupError, verifyDatabase, sha256 } = require('./backup-sqlite');
+const { acquireRecoveryGate } = require('../src/sqlite-instance-lock');
 
 const SQLITE_HEADER = Buffer.from('SQLite format 3\0', 'latin1');
 
 class RestoreError extends Error {}
 
-const usage = `Usage: node scripts/restore-sqlite.js --backup <verified-backup> [--target <database>]
+const usage = `Usage: node scripts/restore-sqlite.js --backup <verified-backup> [--target <database>] [--sha256 <checksum>]
 
 Defaults:
   --target    $DATABASE_PATH, otherwise data/propinet.db
@@ -23,10 +24,10 @@ const parseArguments = argv => {
     const argument = argv[index];
     if (argument === '--help' || argument === '-h') {
       options.help = true;
-    } else if (argument === '--backup' || argument === '--target') {
+    } else if (argument === '--backup' || argument === '--target' || argument === '--sha256') {
       const value = argv[index + 1];
       if (!value || value.startsWith('--')) throw new RestoreError(`${argument} requires a value.`);
-      options[argument === '--backup' ? 'backup' : 'target'] = value;
+      options[argument === '--sha256' ? 'checksum' : argument.slice(2)] = value;
       index += 1;
     } else {
       throw new RestoreError(`Unknown argument: ${argument}`);
@@ -58,18 +59,26 @@ const verifySqliteHeader = filePath => {
   }
 };
 
-const sha256 = filePath => new Promise((resolve, reject) => {
-  const hash = crypto.createHash('sha256');
-  const stream = fs.createReadStream(filePath);
-  stream.on('error', reject);
-  stream.on('data', chunk => hash.update(chunk));
-  stream.on('end', () => resolve(hash.digest('hex')));
-});
+const assertAbsent = (filePath, message) => {
+  try {
+    fs.lstatSync(filePath);
+  } catch (error) {
+    if (error.code === 'ENOENT') return;
+    throw error;
+  }
+  throw new RestoreError(message);
+};
 
-const restoreBackup = async ({ backup, target }) => {
+const restoreBackupUnlocked = async ({ backup, target, checksum }) => {
   const backupPath = path.resolve(backup);
   const targetPath = path.resolve(target);
+  if (checksum !== undefined && !/^[a-fA-F0-9]{64}$/.test(checksum)) {
+    throw new RestoreError('The expected SHA-256 must contain exactly 64 hexadecimal characters.');
+  }
   verifySqliteHeader(backupPath);
+  for (const suffix of ['-wal', '-shm', '-journal']) {
+    assertAbsent(`${backupPath}${suffix}`, 'The backup has SQLite sidecars; use a self-contained backup.');
+  }
   try {
     verifyDatabase(backupPath);
   } catch (error) {
@@ -80,21 +89,29 @@ const restoreBackup = async ({ backup, target }) => {
   const targetDirectory = fs.realpathSync(path.dirname(targetPath));
   const unique = `${Date.now()}-${process.pid}-${crypto.randomBytes(3).toString('hex')}`;
   const partialPath = path.join(targetDirectory, `.propinet-sqlite-restore-${unique}.partial`);
-  try {
-    fs.lstatSync(targetPath);
-    throw new RestoreError('The target database already exists; preserve and move it before restoring.');
-  } catch (error) {
-    if (error.code !== 'ENOENT') throw error;
+  assertAbsent(targetPath, 'The target database already exists; preserve and move it before restoring.');
+  for (const suffix of ['-wal', '-shm', '-journal', '.instance-lock']) {
+    assertAbsent(`${targetPath}${suffix}`, 'The target has a SQLite sidecar or instance lock; stop all users and preserve the files before restoring.');
   }
+  let ownsPartial = false;
   try {
-    fs.copyFileSync(backupPath, partialPath, fs.constants.COPYFILE_EXCL);
+    fs.closeSync(fs.openSync(partialPath, 'wx', 0o600));
+    ownsPartial = true;
+    fs.copyFileSync(backupPath, partialPath);
     verifyDatabase(partialPath);
     fs.chmodSync(partialPath, 0o600);
+    const restoredChecksum = await sha256(partialPath);
+    if (checksum && restoredChecksum !== checksum.toLowerCase()) {
+      throw new RestoreError('The backup SHA-256 does not match the expected checksum.');
+    }
+    for (const suffix of ['-wal', '-shm', '-journal', '.instance-lock']) {
+      assertAbsent(`${targetPath}${suffix}`, 'The target has a SQLite sidecar or instance lock; stop all users and preserve the files before restoring.');
+    }
     fs.linkSync(partialPath, targetPath);
     return {
       path: targetPath,
       bytes: fs.statSync(targetPath).size,
-      checksum: await sha256(targetPath)
+      checksum: restoredChecksum
     };
   } catch (error) {
     if (error.code === 'EEXIST') {
@@ -103,11 +120,22 @@ const restoreBackup = async ({ backup, target }) => {
     if (error instanceof RestoreError) throw error;
     throw new RestoreError(`Restore failed (${error.code || error.name || 'error'}).`);
   } finally {
-    try {
-      fs.unlinkSync(partialPath);
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw new RestoreError(`Could not remove restore partial file (${error.code}).`);
+    if (ownsPartial) {
+      try {
+        fs.unlinkSync(partialPath);
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw new RestoreError(`Could not remove restore partial file (${error.code}).`);
+      }
     }
+  }
+};
+
+const restoreBackup = async options => {
+  const release = acquireRecoveryGate(options.target);
+  try {
+    return await restoreBackupUnlocked(options);
+  } finally {
+    release();
   }
 };
 
@@ -121,7 +149,7 @@ const main = async () => {
   const target = options.target
     || process.env.DATABASE_PATH
     || path.join(__dirname, '..', 'data', 'propinet.db');
-  const result = await restoreBackup({ backup: options.backup, target });
+  const result = await restoreBackup({ backup: options.backup, target, checksum: options.checksum });
   console.log('Backup restored and verified without replacing an existing target.');
   console.log(`File: ${result.path}`);
   console.log(`Size: ${result.bytes} bytes`);

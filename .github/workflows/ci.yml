@@ -70,12 +70,19 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           cache: npm
+      - name: Install encryption test tools
+        run: |
+          sudo -A apt-get update
+          sudo -A apt-get install -y age
+          age --version
+          command -v age-keygen
       - run: npm ci
       - name: Run tests with isolated PostgreSQL 17
         env:
           TEST_POSTGRES_URL: postgres://propinet_ci:ci-only-postgres-password@127.0.0.1:5432/propinet_test_ci
           TEST_POSTGRES_DATABASE: propinet_test_ci
           REQUIRE_POSTGRES_TESTS: 'true'
+          REQUIRE_AGE_TESTS: 'true'
         run: |
           unset LOCAL_POSTGRES_ENABLED LOCAL_POSTGRES_URL LOCAL_POSTGRES_DATABASE LOCAL_POSTGRES_SCHEMA
           unset PGHOST PGHOSTADDR PGPORT PGDATABASE PGUSER PGPASSWORD PGSERVICE PGSERVICEFILE
@@ -92,3 +99,12 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build Docker image
         run: docker build --tag propinet-ci:local .
+      - name: Verify recovery runtime dependencies
+        run: |
+          docker run --rm --network none --entrypoint sh propinet-ci:local -c '
+            command -v age &&
+            command -v age-keygen &&
+            test -x /app/scripts/backup-alert.js &&
+            test -x /app/scripts/transfer-r2-backup.js &&
+            node -e "require(\"better-sqlite3\"); require(\"@aws-sdk/client-s3\")"
+          '

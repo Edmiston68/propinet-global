@@ -1,5 +1,6 @@
 const crypto = require('node:crypto');
 const bcrypt = require('bcryptjs');
+const { hashPasswordSync, comparePasswordSync } = require('./password-hash');
 
 const DEFAULT_ADMIN_EMAIL = 'admin@propinet.global';
 const DEFAULT_ADMIN_PASSWORD = 'Admin@1234';
@@ -18,13 +19,13 @@ const initializeAdminUser = (db, { email, password, production = false }) => {
   const shouldRotateExistingPassword = production
     && normalizedEmail === DEFAULT_ADMIN_EMAIL
     && existing
-    && bcrypt.compareSync(DEFAULT_ADMIN_PASSWORD, existing.password_hash);
+    && comparePasswordSync(DEFAULT_ADMIN_PASSWORD, existing.password_hash);
   const existingPasswordHash = shouldRotateExistingPassword
-    ? bcrypt.hashSync(password, 12)
+    ? hashPasswordSync(password)
     : existing?.password_hash;
-  const newPasswordHash = existing ? null : bcrypt.hashSync(password, 12);
+  const newPasswordHash = existing ? null : hashPasswordSync(password);
   const shouldDemoteDefaultAdmin = defaultAdmin
-    && bcrypt.compareSync(DEFAULT_ADMIN_PASSWORD, defaultAdmin.password_hash);
+    && comparePasswordSync(DEFAULT_ADMIN_PASSWORD, defaultAdmin.password_hash);
   const demotedPasswordHash = shouldDemoteDefaultAdmin
     ? bcrypt.hashSync(crypto.randomBytes(32).toString('hex'), 12)
     : null;
@@ -33,9 +34,10 @@ const initializeAdminUser = (db, { email, password, production = false }) => {
     if (existing) {
       if (production) {
         db.prepare(`
-          UPDATE users SET is_admin = 1, password_hash = ?, updated_at = CURRENT_TIMESTAMP
+          UPDATE users SET is_admin = 1, password_hash = ?,
+            auth_token_version = auth_token_version + ?, updated_at = CURRENT_TIMESTAMP
           WHERE id = ?
-        `).run(existingPasswordHash, existing.id);
+        `).run(existingPasswordHash, shouldRotateExistingPassword ? 1 : 0, existing.id);
       }
     } else {
       db.prepare(`
@@ -51,7 +53,8 @@ const initializeAdminUser = (db, { email, password, production = false }) => {
 
     if (shouldDemoteDefaultAdmin) {
       db.prepare(`
-        UPDATE users SET is_admin = 0, password_hash = ?, updated_at = CURRENT_TIMESTAMP
+        UPDATE users SET is_admin = 0, password_hash = ?,
+          auth_token_version = auth_token_version + 1, updated_at = CURRENT_TIMESTAMP
         WHERE id = ?
       `).run(demotedPasswordHash, defaultAdmin.id);
     }

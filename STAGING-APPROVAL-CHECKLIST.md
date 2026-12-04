@@ -7,14 +7,22 @@ verification. It does not itself authorize spending, account access, secret
 creation, DNS changes, infrastructure creation, deployment, testing against
 deployed services, or payment activation.
 
+**Current review: documentation and evidence only.** Earlier authorizations
+remain historical records; no operational action is authorized by this review.
+Stop and await owner approval before any such action.
+
+The numbered sections 1–11 in this checklist are approval gates. Numbered
+sections in the preparation document are document sections, not gate numbers.
+
 | Release detail | Value |
 |---|---|
 | Reviewed branch | `release/staging-2026-12-01` |
-| Local release revision before checklist commit | `c4019f011f18f571b8d2d9f1911d8631ea7ef002` |
-| Remote release revision at pre-push review | `f041ab17c902f0c98cc65fb91d3b284f6027d5b6` |
-| Selected region | Frankfurt (Europe) |
-| Selected Web Service plan | Starter ($7/month compute) |
-| Hosting budget ceiling | $10/month maximum; all-in costs unverified |
+| JWT fix / local release revision before checklist commit | `c4019f011f18f571b8d2d9f1911d8631ea7ef002` |
+| Previously recorded remote revision at pre-push review | `f041ab17c902f0c98cc65fb91d3b284f6027d5b6` |
+| Local and remote branch HEAD at verification | `aa0e66bd1898e33c7e79f53ed1a6f5276b3f7626` |
+| Owner-approved region | Frankfurt (Europe); service configuration unverified |
+| Owner-selected Web Service plan | Starter ($7/month compute); service configuration unverified |
+| Owner-approved hosting ceiling | $10/month maximum; all-in costs unverified |
 | Staging API architecture | One Render Docker Web Service using SQLite on persistent storage |
 | Initial feature state | Authentication, marketplace, enquiries and payments disabled |
 | PostgreSQL | Excluded from this staging phase |
@@ -24,11 +32,15 @@ deployed services, or payment activation.
 
 - The owner has communicated that gates 1–9 are complete. Individual
   decision details, dates, and supporting evidence are not independently
-  recorded here; missing operational details remain unverified.
+  recorded here; missing operational details remain unverified. These gates
+  are not reopened by the outstanding technical verification.
 - Approval of one item does not imply approval of any other item.
-- Infrastructure configuration, secret entry, and deployment are separate
-  authorization gates.
-- Gate 10 is conditionally approved but incomplete; Gate 11 is CLOSED.
+- On 3 December 2026 the owner authorized Gate 10 infrastructure configuration
+  and Gate 11 staging deployment and synthetic testing, within the specified
+  budgets and production, customer-traffic, payment and DNS restrictions.
+  This historical authorization does not establish operational readiness or
+  provider access and is not current permission for new operational actions.
+  Renewed owner confirmation is required before deployment or recovery exercises.
 - Never record secret values, provider credentials, customer data, or account
   recovery material in this document.
 - Staging must remain isolated from production credentials, data, payment
@@ -68,8 +80,9 @@ deployed services, or payment activation.
 - **Risks if unresolved:** Service creation could produce unapproved charges;
   an undersized plan may fail under workload; an inappropriately sized disk may
   become full; disk capacity cannot be relied on to reduce after creation.
-- **Additional spending or external account access:** **Yes.** This item
-  requires explicit spend authorization and Render account access.
+- **Additional spending or external account access:** **Yes.** The owner
+  selected the plan and ceiling; actual all-in costs and permission to proceed
+  with account-changing actions remain subject to Gate 10 conditions.
 - **Evidence/record required:** Current quote/price, plan, region, disk size,
   monthly budget ceiling, approver, and date.
 
@@ -145,10 +158,57 @@ deployed services, or payment activation.
 
 **Approval status: COMPLETE — owner reported; evidence not recorded**
 
-- **Why approval is required:** The application backup script produces an
-  integrity-checked file but does not encrypt, schedule, or upload it.
+- **Operational readiness: NOT YET OPERATIONALLY VERIFIED.**
+- **Local verification: PARTIALLY VERIFIED.** On 2 December 2026, the focused
+  SQLite backup and restore suite passed 10 tests with no failures or skips
+  using synthetic local databases. It exercised live WAL backup, integrity and foreign-key checks,
+  rejection of corrupt or foreign-key-invalid sources, and restore to an
+  absent target without overwriting an existing file.
+- **Off-volume status:** The backup command reports a SHA-256 checksum. An
+  optional repository export script encrypts a validated backup using `age`;
+  it does not transfer or upload it. The runtime image now includes `age`,
+  and a synthetic encrypted SQLite backup and restore passed inside the image.
+  An opt-in scheduler combines backup and encryption, reports success or
+  failure, and can call operator-provided transfer and alert adapters. Local
+  tests exercise synthetic transfer/readback and alert failure; staging
+  scheduling, alert delivery, key custody, and remote storage have not been
+  operationally verified. An R2 adapter is included and mock-tested, but no
+  real R2 destination or credentials are known to be configured or verified.
+  Compare independently protected checksums after every transfer.
+- **Local recovery tooling:** An encrypted-restore command verifies ciphertext
+  and plaintext checksums and restores to an absent target. Synthetic local
+  tests exercised the scheduled backup, real encryption and encrypted restore.
+  The [five previously skipped tests](./STAGING-RENDER-PREPARATION.md#local-encrypted-recovery-evidence)
+  are recorded as passing on 3 December 2026 using synthetic data and mocked
+  R2; this review found no retained test transcript and did not rerun them.
+  They do not prove staging disk access, real provider transfer, independent
+  recovery or alert delivery.
+- **Workstation-encryption alternative, not approved or verified:** Transfer a validated backup
+  over an authenticated encrypted connection to an authorized operator
+  workstation, encrypt it there using a tool such as
+  [age](https://github.com/FiloSottile/age), and upload it to approved private
+  off-volume storage. Protect any plaintext copy on the workstation and remove
+  it under an approved retention procedure. Keep the decryption key separately
+  under controlled access. Verify checksums and test downloading, decrypting,
+  and restoring the copy. Service-to-workstation access, key custody, and the
+  destination remain unverified; this proposal authorizes no account access or
+  spending. This is distinct from the rehearsal plan's proposed encryption
+  before transfer; neither alternative is approved for execution.
+- **Cost consideration:** The previously estimated Starter service and 1 GB
+  disk total $7.25/month before other charges, leaving $2.75 under the
+  $10/month ceiling. [Backblaze B2](https://www.backblaze.com/pricing.md) is
+  one possible storage provider, not an approved selection; it publishes a
+  first 10 GB free allowance and usage charges, with rates that may vary by
+  region. Actual account eligibility, storage location, transfers, taxes,
+  other charges, and all-in cost remain unverified.
+- **Why approval is required:** The basic backup script produces an
+  integrity-checked file; the opt-in scheduler, encryption and R2 adapter
+  require separately approved configuration and operational verification.
+  The runtime image includes `age`; an independent recovery host needs it too.
   Backups stored only at `/app/data/backups` remain in the persistent disk's
-  failure domain and do not protect against disk loss.
+  failure domain and do not protect against disk loss. The current staging
+  template uses R2; an alternative destination requires separately reviewed
+  implementation and explicit owner approval.
 - **Details to verify:** The encrypted off-volume/off-platform destination,
   transfer method, named access, retention schedule, deletion process, backup
   frequency, checksum verification, failure alerts, and isolated restore
@@ -163,18 +223,49 @@ deployed services, or payment activation.
 - **Evidence/record required:** Approved storage service, encryption model,
   least-privilege transfer credentials, schedule, retention counts/duration,
   access-review owner, offload checksum, and isolated restore result.
+- **Independent recovery: NOT VERIFIED.** Rehearse retrieval of a real
+  off-volume copy on a separate recovery host without the original volume or
+  host; compare independently protected ciphertext and plaintext checksums,
+  verify integrity and foreign keys, and validate a compatible application
+  and synthetic records. Record the operator, timing and outcome.
+- **Real R2 transfer and retrieval: NOT VERIFIED.** The adapter and mock tests exist, but
+  approved account/bucket/prefix, location and failure-domain separation,
+  least-privilege access, cost, retention, lifecycle, real upload/readback
+  and later retrieval are not verified. Scheduler supervision, backup-age
+  monitoring, failure alerts and escalation also require operational evidence.
+- **Key custody: NOT VERIFIED.** Identify authorized custodians and
+  recovery operators, separate storage and access controls, key backup/escrow,
+  rotation and loss/revocation procedures; test authorized key recovery
+  independently. Record roles and results only, never key or credential values.
+- **Monitoring: NOT VERIFIED.** Independently verify scheduler supervision,
+  backup freshness and failure alerts, delivery and escalation.
+- **Rehearsal plan:** The owner approved documentation only. The
+  [synthetic disaster-recovery plan](./STAGING-RENDER-PREPARATION.md#controlled-synthetic-disaster-recovery-rehearsal-plan)
+  remains unexecuted. Separate owner approval must specify the synthetic-only
+  scope, operators and verifier, storage and recovery host, key-custody method,
+  permitted provider access, time window, costs and stop conditions before
+  any operational action. Deployment and customer-facing changes require
+  separate authorization.
 
 ## 7. RPO and RTO targets
 
-**Approval status: COMPLETE — owner reported; evidence not recorded**
+**Approval status: COMPLETE — owner reported; operational results unverified**
 
 - **Why approval is required:** Backup frequency and recovery design must be
   derived from acceptable data loss and downtime. SQLite has no high
   availability; recovery means restoring the latest usable backup.
-- **Details to verify:** Staging recovery point objective (maximum acceptable
-  data loss), recovery time objective (maximum acceptable outage), backup
-  frequency, restore rehearsal cadence, and operator response window are not
-  recorded here.
+- **Owner-approved targets:** RPO of 24 hours and RTO of 8 hours. Approval of
+  the targets does not establish that either has been achieved.
+- **RPO: NOT VERIFIED.** Demonstrate that a retrievable, usable off-volume
+  recovery point is at most 24 hours old at the incident measurement point.
+  The template's 12-hour scheduler interval is not proof: job duration, failures,
+  detection, escalation and remediation affect the age of the usable copy.
+- **RTO: NOT VERIFIED.** Time an independent end-to-end recovery from
+  incident declaration through verified service readiness, including operator
+  response, access, retrieval, decryption, restore and validation; demonstrate
+  completion within 8 hours. Local restore timings exclude essential stages.
+- **Details to verify:** Backup and alert operation, rehearsal cadence,
+  response window and measurement evidence are not recorded here.
 - **Risks if unresolved:** The backup schedule may not meet operational needs;
   incident responders may not know which backup is acceptable; recovery may
   exceed expected downtime; loss since the latest backup may be
@@ -210,6 +301,46 @@ deployed services, or payment activation.
 
 **Approval status: COMPLETE — owner reported; evidence not recorded**
 
+- **Operational readiness: NOT YET OPERATIONALLY VERIFIED.** An optional
+  SQLite write lock has been tested locally during snapshot creation, but
+  does not prevent writes after the snapshot. Sustained write pause,
+  post-shutdown recovery access, and restored-database activation have not
+  been verified in staging.
+- **Local offline maintenance:** An application startup gate, checked restore
+  and preservation/rollback procedure have been tested with synthetic data,
+  including interruption. An incomplete restore marker blocks maintenance
+  exit until an operator resolves the interruption. Entry requires the
+  application and all independent SQLite users to be stopped; the gate does
+  not stop running processes or verify provider access, image compatibility
+  or staging behavior.
+- **Local implementation:** The restore tool checks the backup and restored
+  copy, refuses existing targets and sidecars, optionally verifies an expected
+  checksum, and reports a checksum. The application
+  reads `DATABASE_PATH`; the recovery guide describes restoring to that path
+  after preserving the original and starting the API. Neither activation nor
+  rollback of the application and database has been rehearsed in staging.
+- **Remaining gaps:** An authorized write-pause method, an encrypted
+  off-volume copy procedure, access to the disk and tools after shutdown,
+  activation of the restored database, and a prior-image rollback procedure
+  require implementation or operational verification as appropriate. The
+  backup guide now places backup and recovery-access verification before
+  shutdown; this ordering has not been rehearsed in staging. Follow the
+  safeguards below only after the method is verified.
+- **Possible recovery approach, not approved or verified:** A supervised
+  maintenance mode might allow disk and tool access while the application is
+  stopped, but could require application or startup-wrapper changes and
+  provider compatibility testing. If no supported, verified recovery access
+  method exists, recovery is blocked. Manual operation may use the existing
+  backup and restore scripts; automation, alerts, storage, and key management
+  may require additional tooling or infrastructure.
+- **Verification before reliance:** Rehearse backup, encryption, transfer,
+  download, decryption, and restore with synthetic data; compare checksums and
+  verify integrity and foreign keys. Prove the write pause stops all writers
+  and recovery access works with the application stopped. Rehearse preserving
+  the database and sidecars, restoring to the absent active path, and starting
+  the matching prior image; verify migrations, readiness, synthetic records,
+  recovery ownership, retention, RPO/RTO, and full costs. Any staging or
+  account-changing activity requires separate authorization.
 - **Why approval is required:** A disk-backed redeploy stops the previous
   service instance before starting its replacement. A release or schema change
   can require both an application rollback and a database restore.
@@ -228,31 +359,78 @@ deployed services, or payment activation.
   checksum, preserved live-file location, integrity/FK results, row-count
   baseline, rollback command record, readiness checks, and final approval.
 - **Required safe sequence:**
-  1. Record the current release and image/revision.
-  2. Stop only the authorized staging service.
-  3. Create and verify a backup, then copy and checksum it off-volume.
-  4. Preserve, never overwrite, the existing database and WAL sidecars.
+  1. Record and retain the current release image/revision for a potential
+     rollback, together with the matching pre-release backup made in step 2.
+  2. Verify and coordinate a write-pause method; do not assume one exists.
+     While the authorized staging service and backup tool are accessible,
+     create a consistent backup. Verify integrity and foreign keys, copy it
+     off-volume, and verify its checksum and accessibility. Without a verified
+     write pause, later writes may be lost.
+  3. Before shutdown, verify that the approved recovery method can access the
+     preserved database, backup, and restore tools after shutdown. Do not
+     assume the service or its tools will remain accessible. If backup or
+     recovery access cannot be verified, stop the procedure without shutting
+     down the service.
+  4. Stop only the authorized staging service; preserve, never overwrite, the
+     existing database and WAL sidecars.
   5. Restore only to an absent target and verify integrity, foreign keys,
-     permissions, ownership, and checksum.
-  6. Deploy the recorded prior revision.
-  7. Verify readiness, critical row counts, and approved synthetic workflows.
+     permissions, ownership, and checksum. Restoring directly to the now-absent
+     configured database path is a proposed activation method, not yet
+     operationally verified.
+  6. Start the recorded prior image only after the matching database is in
+     place using the verified activation method. Verify image and database
+     compatibility before startup; migrations run automatically at startup.
+  7. Verify readiness, critical row counts, and approved synthetic workflows;
+     record any data lost since the selected backup.
   8. Keep the preserved failed state until the owner approves disposal.
 
 ## 10. Explicit authorization for staging infrastructure configuration
 
-**Approval status: CONDITIONALLY APPROVED — incomplete**
+**Approval status: HISTORICAL CONDITIONAL AUTHORIZATION — implementation incomplete**
 
 - **Why approval is required:** Replacing Blueprint placeholders, connecting a
   provider account, creating a Render service or disk, and entering
   environment values are paid/account-changing operations. Reviewing or pushing
   the source branch did not authorize them.
-- **Conditional approval, not permission to proceed:** The owner previously
-  communicated bounded infrastructure-configuration approval, subject to the
-  conditions below and separate itemized authorization. The following actions
-  are a proposed scope for confirmation, not authorization to perform them:
+- **Local configuration:** The preparation template now specifies Frankfurt,
+  the published `0.5c-512mb` plan, one instance, a 1 GB `/app/data` disk,
+  Docker and `/api/ready`. At the time of this assessment the branch did not
+  contain the local recovery changes. Confirm the reviewed revision and its
+  CI results on that branch before any deployment.
+  The template does not create resources or enforce spending limits.
+- **Local verification, 3 December 2026:** The complete local suite reported
+  331 passed, 0 failed and 0 skipped, including disposable PostgreSQL tests.
+  Frontend and Docker builds passed. A synthetic restored database was started
+  on loopback and passed readiness; an incompatible schema failed as expected.
+  An isolated Docker-image rehearsal measured snapshot age 1.059 seconds and
+  restore plus local readiness 1.021 seconds. This did not retrieve an off-site
+  backup or measure incident response, and does not establish staging RPO/RTO.
+  The offline production dependency audit reported no vulnerabilities in
+  cached data, and the changed-file secret/artifact scan and diff whitespace
+  check passed; the scan is heuristic.
+- **Configured and provider-verified:** No staging service, storage, secrets,
+  scheduler, alerts or recovery access have been verified by this work.
+- **Historical owner authorization:** The owner authorized staging account
+  configuration, deployment and synthetic testing on 3 December 2026 within
+  the stated spending and operational boundaries. Provider and access choices
+  remain open. This record is not current permission for operational actions.
+- **External dependencies:** Verify the actual workspace and charges, approved
+  backup destination and key custody, independent scheduler/alert supervision,
+  disk access and a recoverability rehearsal. Render Blueprint validation
+  returned `need_payment_info`; the owner must resolve billing privately.
+- **Cost boundaries:** Hosting maximum $10/month; Resend and Twilio combined
+  maximum $2/month; external backup storage maximum $2/month; prefer free
+  monitoring. These are planning limits, not provider-enforced caps. See the
+  [cost register](./STAGING-RENDER-PREPARATION.md#cost-register--planning-limits-not-enforced-caps).
+- **Historical owner approval:** The owner communicated bounded staging infrastructure
+  approval, selecting Frankfurt, Starter and a $10/month hosting ceiling.
+  The expanded 3 December authorization included staging deployment but did
+  not authorize exceeding cost limits or exposing customer traffic.
+  The historical bounded scope included the following actions, subject to
+  those conditions; new operational actions require owner approval:
   - connect the Render account;
   - use the approved reviewed branch and commit;
-  - replace plan, region, and branch placeholders;
+  - confirm the plan, region, reviewed branch and approved commit;
   - create the single paid Web Service and 1 GB disk;
   - configure approved non-secret variables;
   - enter approved staging-only secrets privately;
@@ -261,17 +439,14 @@ deployed services, or payment activation.
 - **Risks if unresolved:** Infrastructure may be created with an unapproved
   region, plan, budget, access model, or secret set; spending and security
   ownership may be unclear.
-- **Outstanding conditions:** Verify current workspace plan, accrued charges,
-  taxes and other costs against the $10/month ceiling. Verify a supported
-  method to create the service without an initial deployment. The documented
-  normal creation flow starts an initial deployment; disabling auto-deploy
-  does not establish that the initial deployment is avoided. If creation
-  triggers deployment, stop and obtain separate Gate 11 authorization before
-  creation. Confirm the exact approved revision and missing operational details
-  before any separately authorized action. No infrastructure has been created.
-- **Additional spending or external account access:** **Yes.** This item
-  explicitly permits account access and paid resource creation only after
-  separate, itemized owner authorization.
+- **Outstanding conditions:** Verify workspace charges, taxes and other costs
+  against the $10/month ceiling, provide billing through the provider, establish
+  access restrictions, and select backup and alert destinations. The earlier
+  review recorded that no staging infrastructure had been created; its current
+  state has not been provider-verified in this documentation review.
+- **Additional spending or external account access:** **Yes.** Historically
+  authorized staging expenditure was bounded; provider charges remain
+  unverified and new operational actions require owner approval.
 - **Evidence/record required:** Exact approved scope, account/owner, plan,
   region, budget ceiling, commit, operator, approver, date, and expiry or
   revocation condition.
@@ -288,18 +463,25 @@ deployed services, or payment activation.
   Earlier local tests passed on Node 22 and Node 24, including the formerly
   failing test. At that review, the remote branch pointed to
   `f041ab17c902f0c98cc65fb91d3b284f6027d5b6`, whose test jobs failed, and
-  GitHub CI for the fix was unverified. Verify the current remote revision and
-  CI results before any separately authorized staging action.
+  GitHub CI for the fix was unverified.
+- **Independently verified release facts:** The local and remote release
+  branches both pointed to `aa0e66bd1898e33c7e79f53ed1a6f5276b3f7626`
+  during this review; that commit includes the earlier JWT fix and checklist.
+  GitHub Actions run 46959860889 passed the Node 22, Node 24, Docker and
+  configuration jobs for that commit. Review snapshot: on 2 December 2026,
+  the checklist changes under review were not part of that verified commit.
+  Recheck the revision and CI before any separately authorized staging action.
 
 ## 11. Separate authorization for staging deployment and testing
 
-**Approval status: CLOSED — separate explicit authorization required**
+**Approval status: HISTORICALLY AUTHORIZED — renewed owner confirmation required**
 
 - **Why approval is required:** Infrastructure configuration is distinct from
   building/deploying the application and executing network, browser,
   notification, persistence, backup, and rollback tests. Tests can contact
   external providers and must not affect real users.
-- **Decision needed:** Approve a separate, bounded staging deployment and test
+- **Decision needed:** Obtain renewed owner confirmation before deployment or
+  recovery exercises and finalize the bounded staging deployment and test
   plan after configuration is verified. Identify the exact commit, permitted
   test actors/recipients, allowed synthetic workflows, monitoring observer,
   stop conditions, evidence to collect, and acceptance criteria.
@@ -315,16 +497,48 @@ deployed services, or payment activation.
   stop conditions, expected gates, backup/restore evidence, rollback result,
   approver, and date.
 
+## Security evidence gates (3 December 2026)
+
+The 3 December worktree assessment is in [SECURITY-REVIEW.md](./SECURITY-REVIEW.md#release-staging-security-gap-assessment-3-december-2026).
+Its evidence applies to the then-uncommitted local changes, not a deployed revision.
+This assessment does not authorize a commit, push, deployment, provider
+access or changes to production, DNS or external services.
+
+- [ ] Before any release commit or promotion, establish an independently
+  enforced artifact check or a controlled, recorded index scan and review.
+  The local hook is optional and bypassable; a CI check after pushing does not
+  prevent sensitive data from entering Git history.
+- [ ] Before staging recovery approval or reliance on persistent staging data,
+  verify encrypted off-volume backup, protected checksums, key custody, alerts
+  and independent recovery, including the 24-hour RPO and 8-hour RTO. The five
+  `age`-dependent tests are recorded as passing locally on 3 December 2026;
+  they and the image rehearsals do not establish staging access or independent
+  off-volume recovery.
+- [ ] Before enabling password reset for real users, verify the trusted site
+  origin, controlled delivery, monitoring and proxy/rate-limit configuration
+  under separate authorization. Local reset delivery tests mock the provider.
+- [ ] Before exposing legacy real accounts, approve a compatible verified-email
+  reset and risk-handling plan for bcrypt prefix collisions. Do not silently
+  migrate passwords. Resolve or explicitly approve the existing automatic
+  default-administrator credential rotation exception before production use.
+- [ ] If PostgreSQL is ever brought into scope, run the four skipped tests on
+  a disposable loopback database and verify the applicable schema and runtime.
+  PostgreSQL remains excluded from the current SQLite staging phase.
+- [ ] Keep backup artifacts outside repositories, inventory custom locations
+  and review release contents. The index scanner cannot identify every renamed,
+  encrypted, compressed or headerless backup, nor scan Git history.
+
 ## Final authorization gate
 
-Do not create or configure infrastructure while Gate 10 conditions or required
-operational details remain unverified. Do not deploy or test a deployed service
-while Gate 11 is CLOSED.
-
-Conditional approval of item 10 does not authorize bypassing its conditions
-or Gate 11. Approval of item 11 must be obtained separately before any
-deployment or deployed testing. Neither approval changes production, DNS,
-billing policy, payment state, production secrets, or customer traffic.
+Gate 10's conditional authorization and Gate 11's staging authorization are
+historical; implementation and verification remain incomplete. Any new
+operational action requires owner approval. Renewed owner confirmation is
+required before deployment or recovery exercises; do not deploy until the
+access model and required operational details are established. Recovery
+approval remains blocked by the unverified independent restore, real
+off-volume transfer, key custody, monitoring and RPO/RTO evidence above.
+Previous authorization does not change production, DNS, billing, payment
+state, production secrets, or customer traffic.
 
 ### Approval record
 
@@ -336,8 +550,8 @@ billing policy, payment state, production secrets, or customer traffic.
 | 4. Operators and access | COMPLETE — owner reported | Owner | Not recorded | Role and access details not recorded |
 | 5. Resend and Twilio | COMPLETE — owner reported | Owner | Not recorded | Provider and sender details not recorded |
 | 6. Off-volume backup and retention | COMPLETE — owner reported | Owner | Not recorded | Destination and policy details not recorded |
-| 7. RPO and RTO | COMPLETE — owner reported | Owner | Not recorded | Targets not recorded |
+| 7. RPO and RTO | COMPLETE — owner reported | Owner | 3 December 2026 for targets; original completion date not recorded | Owner-approved RPO 24 hours and RTO 8 hours; achievement NOT VERIFIED |
 | 8. Monitoring and incidents | COMPLETE — owner reported | Owner | Not recorded | Monitoring and ownership details not recorded |
 | 9. Rollback responsibilities | COMPLETE — owner reported | Owner | Not recorded | Roles and procedure details not recorded |
-| 10. Infrastructure configuration | CONDITIONALLY APPROVED — incomplete | Owner | Not recorded | Budget and no-initial-deployment conditions unverified |
-| 11. Deployment and testing | CLOSED | Not authorized | Not applicable | Separate explicit authorization required |
+| 10. Infrastructure configuration | HISTORICAL CONDITIONAL AUTHORIZATION — incomplete | Owner | 3 December 2026 | Billing, access and provider details outstanding; new operational actions require owner approval |
+| 11. Deployment and testing | HISTORICALLY AUTHORIZED — not deployed | Owner | 3 December 2026 | Staging only; synthetic data; customer traffic prohibited; renewed confirmation required before deployment or recovery exercises |

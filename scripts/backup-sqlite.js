@@ -3,12 +3,28 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const Database = require('better-sqlite3');
+const { acquireRecoveryGate } = require('../src/sqlite-instance-lock');
 
 const SQLITE_HEADER = Buffer.from('SQLite format 3\0', 'latin1');
 
 class BackupError extends Error {}
 
-const usage = `Usage: node scripts/backup-sqlite.js [--source <database>] [--dest-dir <directory>]
+const acquireBackupJobLock = directory => {
+  const lock = path.join(directory, '.propinet-backup-job.lock');
+  let descriptor;
+  try {
+    descriptor = fs.openSync(lock, 'wx', 0o600);
+  } catch (error) {
+    if (error.code === 'EEXIST') throw new BackupError('Backup job lock exists; investigate before removing it.');
+    throw error;
+  }
+  return () => {
+    fs.closeSync(descriptor);
+    fs.unlinkSync(lock);
+  };
+};
+
+const usage = `Usage: node scripts/backup-sqlite.js [--source <database>] [--dest-dir <directory>] [--pause-writes]
 
 Defaults:
   --source    $DATABASE_PATH, otherwise data/propinet.db
@@ -22,6 +38,8 @@ const parseArguments = argv => {
     const argument = argv[index];
     if (argument === '--help' || argument === '-h') {
       options.help = true;
+    } else if (argument === '--pause-writes') {
+      options.pauseWrites = true;
     } else if (argument === '--source' || argument === '--dest-dir') {
       const value = argv[index + 1];
       if (!value || value.startsWith('--')) throw new BackupError(`${argument} requires a value.`);
@@ -57,6 +75,7 @@ const assertSqliteFile = filePath => {
 const timestamp = () => new Date().toISOString().replace(/[-:.]/g, '');
 
 const verifyDatabase = filePath => {
+  assertSqliteFile(filePath);
   const database = new Database(filePath, { readonly: true, fileMustExist: true });
   try {
     const integrity = database.pragma('integrity_check');
@@ -80,7 +99,15 @@ const removeIfExists = filePath => {
   }
 };
 
-const createBackup = async ({ source, destDir }) => {
+const sha256 = filePath => new Promise((resolve, reject) => {
+  const hash = crypto.createHash('sha256');
+  const stream = fs.createReadStream(filePath);
+  stream.on('error', reject);
+  stream.on('data', chunk => hash.update(chunk));
+  stream.on('end', () => resolve(hash.digest('hex')));
+});
+
+const createBackupUnlocked = async ({ source, destDir, pauseWrites = false }) => {
   const sourcePath = path.resolve(source);
   const destinationDirectory = path.resolve(destDir);
   assertSqliteFile(sourcePath);
@@ -101,12 +128,26 @@ const createBackup = async ({ source, destDir }) => {
   }
 
   let source_db;
+  let writeLock;
+  let checksum;
+  let ownsPartial = false;
   try {
+    if (pauseWrites) {
+      writeLock = new Database(sourcePath, { fileMustExist: true, timeout: 1000 });
+      writeLock.exec('BEGIN IMMEDIATE');
+    }
     // A read-only connection cannot modify the source; the backup API copies a consistent snapshot, including WAL content.
     source_db = new Database(sourcePath, { readonly: true, fileMustExist: true });
+    fs.closeSync(fs.openSync(partialPath, 'wx', 0o600));
+    ownsPartial = true;
     await source_db.backup(partialPath);
     source_db.close();
     source_db = undefined;
+    if (writeLock) {
+      writeLock.exec('ROLLBACK');
+      writeLock.close();
+      writeLock = undefined;
+    }
 
     // Convert the copy to a single self-contained file so no -wal/-shm sidecars are needed to restore it.
     const copy = new Database(partialPath, { fileMustExist: true });
@@ -117,6 +158,7 @@ const createBackup = async ({ source, destDir }) => {
     }
     verifyDatabase(partialPath);
     fs.chmodSync(partialPath, 0o600);
+    checksum = await sha256(partialPath);
     // A hard link fails with EEXIST instead of replacing an existing backup.
     fs.linkSync(partialPath, finalPath);
   } catch (error) {
@@ -125,17 +167,30 @@ const createBackup = async ({ source, destDir }) => {
     throw new BackupError(`Backup failed (${error.code || error.name || 'error'}).`);
   } finally {
     if (source_db?.open) source_db.close();
-    try {
-      removeIfExists(partialPath);
-      removeIfExists(`${partialPath}-wal`);
-      removeIfExists(`${partialPath}-shm`);
-      removeIfExists(`${partialPath}-journal`);
-    } catch {
-      // The partial file is hidden and never treated as a valid backup.
+    if (writeLock?.open) writeLock.close();
+    if (ownsPartial) {
+      try {
+        removeIfExists(partialPath);
+        removeIfExists(`${partialPath}-wal`);
+        removeIfExists(`${partialPath}-shm`);
+        removeIfExists(`${partialPath}-journal`);
+      } catch (error) {
+        throw new BackupError(`Could not remove backup partial files (${error.code || error.name}); inspect the backup directory.`);
+      }
     }
   }
 
-  return { path: finalPath, bytes: fs.statSync(finalPath).size };
+  return { path: finalPath, bytes: fs.statSync(finalPath).size, checksum };
+};
+
+const createBackup = async options => {
+  assertSqliteFile(path.resolve(options.source));
+  const release = acquireRecoveryGate(options.source);
+  try {
+    return await createBackupUnlocked(options);
+  } finally {
+    release();
+  }
 };
 
 const main = async () => {
@@ -150,10 +205,11 @@ const main = async () => {
   const destDir = options.destDir
     || process.env.BACKUP_DIR
     || path.join(path.dirname(path.resolve(source)), 'backups');
-  const result = await createBackup({ source, destDir });
+  const result = await createBackup({ source, destDir, pauseWrites: options.pauseWrites });
   console.log('Backup created and verified (integrity_check: ok, foreign_key_check: ok).');
   console.log(`File: ${result.path}`);
   console.log(`Size: ${result.bytes} bytes`);
+  console.log(`SHA-256: ${result.checksum}`);
 };
 
 if (require.main === module) {
@@ -163,4 +219,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { BackupError, createBackup, verifyDatabase };
+module.exports = { BackupError, acquireBackupJobLock, createBackup, verifyDatabase, sha256 };

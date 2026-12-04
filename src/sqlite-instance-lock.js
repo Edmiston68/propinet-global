@@ -137,7 +137,35 @@ const releaseLock = (lockPath, contents) => {
   }
 };
 
-const acquireSqliteInstanceLock = (databasePath, options = {}) => {
+const acquireRecoveryGate = databasePath => {
+  const absolute = path.resolve(databasePath);
+  let canonical;
+  try {
+    canonical = fs.realpathSync(absolute);
+    if (fs.statSync(canonical).nlink !== 1) {
+      throw new Error('Recovery requires a database without hard links.');
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    canonical = path.join(fs.realpathSync(path.dirname(absolute)), path.basename(absolute));
+  }
+  const gate = `${canonical}.maintenance-lock`;
+  const contents = `${process.pid}:${crypto.randomUUID()}\n`;
+  try {
+    createLock(gate, contents);
+  } catch (error) {
+    if (error.code === 'EEXIST') throw new Error('SQLite maintenance or startup lock already exists; recovery operation is blocked.');
+    throw error;
+  }
+  return () => {
+    if (fs.readFileSync(gate, 'utf8') !== contents) {
+      throw new Error('SQLite recovery gate changed; inspect it before proceeding.');
+    }
+    fs.unlinkSync(gate);
+  };
+};
+
+const acquireSqliteInstanceLockInternal = (databasePath, options = {}) => {
   if (typeof databasePath !== 'string' || !databasePath || databasePath === ':memory:') {
     throw new TypeError('SQLite instance lock requires a file database path.');
   }
@@ -152,6 +180,9 @@ const acquireSqliteInstanceLock = (databasePath, options = {}) => {
     }
     held.references += 1;
     return makeLease(held);
+  }
+  if (fs.statSync(database.path, { bigint: true }).nlink !== 1n) {
+    throw new Error('SQLite supports one API process per database; a database with hard links cannot be opened.');
   }
   ensureIdentityLockDirectory();
 
@@ -170,6 +201,9 @@ const acquireSqliteInstanceLock = (databasePath, options = {}) => {
     const current = fs.statSync(database.path, { bigint: true });
     if (`${current.dev}-${current.ino}` !== database.identity) {
       throw new Error('SQLite database path changed while acquiring its instance lock.');
+    }
+    if (current.nlink !== 1n) {
+      throw new Error('SQLite supports one API process per database; a database with hard links cannot be opened.');
     }
   } catch (error) {
     for (const lockPath of acquiredLocks) releaseLock(lockPath, contents);
@@ -192,6 +226,36 @@ const acquireSqliteInstanceLock = (databasePath, options = {}) => {
   heldLocks.set(database.identity, owner);
   process.once('exit', owner.onExit);
   return makeLease(owner);
+};
+
+const acquireSqliteInstanceLock = (databasePath, options = {}) => {
+  if (typeof databasePath !== 'string' || !databasePath || databasePath === ':memory:') {
+    throw new TypeError('SQLite instance lock requires a file database path.');
+  }
+  const absolute = path.resolve(databasePath);
+  fs.mkdirSync(path.dirname(absolute), { recursive: true, mode: options.production ? 0o700 : 0o777 });
+  let canonical;
+  try {
+    canonical = fs.realpathSync(absolute);
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    canonical = path.join(fs.realpathSync(path.dirname(absolute)), path.basename(absolute));
+  }
+  const gate = `${canonical}.maintenance-lock`;
+  const contents = `${process.pid}:${crypto.randomUUID()}\n`;
+  try {
+    createLock(gate, contents);
+  } catch (error) {
+    if (error.code === 'EEXIST') {
+      throw new Error('SQLite supports one API process per database; SQLite maintenance or startup lock already exists; database access is blocked.');
+    }
+    throw error;
+  }
+  try {
+    return acquireSqliteInstanceLockInternal(databasePath, options);
+  } finally {
+    releaseLock(gate, contents);
+  }
 };
 
 const secureDatabaseFiles = (databasePath, options = {}) => {
@@ -230,3 +294,4 @@ const makeLease = owner => {
 
 module.exports = acquireSqliteInstanceLock;
 module.exports.secureDatabaseFiles = secureDatabaseFiles;
+module.exports.acquireRecoveryGate = acquireRecoveryGate;

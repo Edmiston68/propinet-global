@@ -139,6 +139,23 @@ test('Resend receives enquiry emails without exposing credentials in the result'
   assert.equal(JSON.stringify(results).includes('synthetic-resend-api-key-for-tests'), false);
 });
 
+test('recovery alert uses the configured staging recipient and surfaces provider failure', async () => {
+  disableProviders();
+  configureEmail();
+  const { sendBackupAlert } = require('../scripts/backup-alert');
+  let payload;
+  global.fetch = async (url, options) => {
+    payload = JSON.parse(options.body);
+    return { ok: true, status: 200 };
+  };
+  await sendBackupAlert('sqlite_backup_failed', 'operator@example.test');
+  assert.deepEqual(payload.to, ['operator@example.test']);
+  assert.match(payload.text, /sqlite_backup_failed/);
+  global.fetch = async () => ({ ok: false, status: 503 });
+  console.error = () => {};
+  await assert.rejects(sendBackupAlert('sqlite_backup_failed', 'operator@example.test'), /delivery failed/);
+});
+
 test('Twilio receives normalized E.164 SMS requests', async () => {
   disableProviders();
   configureSms();

@@ -169,6 +169,11 @@ test('async SQLite holds the process lock until every shared connection closes',
 
     await second.close();
     second = null;
+    const linkedRestart = trySynchronousStartup(filename);
+    assert.ifError(linkedRestart.error);
+    assert.notEqual(linkedRestart.status, 0);
+    assert.match(linkedRestart.stderr, /hard links/);
+    fs.unlinkSync(hardlink);
     const restarted = trySynchronousStartup(filename);
     assert.ifError(restarted.error);
     assert.equal(restarted.status, 0, restarted.stderr);
@@ -337,7 +342,7 @@ const lockContenderScript = `
     const fs = require('node:fs');
     const path = require('node:path');
     const openSync = fs.openSync;
-    const lockPath = path.join(fs.realpathSync(process.env.TMPDIR), 'database.sqlite.instance-lock');
+    const lockPath = path.join(fs.realpathSync(process.env.TMPDIR), 'database.sqlite.maintenance-lock');
     const releasePath = path.join(process.env.TMPDIR, 'release');
     let waiting = true;
     fs.openSync = function(filename, flags, ...args) {

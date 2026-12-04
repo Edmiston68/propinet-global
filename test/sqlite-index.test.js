@@ -21,6 +21,9 @@ test('index scan detects staged and existing indexed backups without inspecting 
     'custom/copy.db-wal': Buffer.from('dummy'),
     'custom/copy.db-shm': Buffer.from('dummy'),
     'custom/.propinet-sqlite-backup-20260101T123456789Z-42-abcdef.partial': Buffer.from('partial'),
+    'custom/.propinet-sqlite-restore-1-42-abcdef.partial': Buffer.from('partial'),
+    'custom/.propinet-sqlite-decrypt-abcdef.partial': Buffer.from('partial'),
+    'custom/.propinet-encrypted-export-abcdef.partial': Buffer.from('partial'),
     'renamed-wal.data': Buffer.from('377f068200000000', 'hex'),
     'renamed-journal.data': Buffer.from('d9d505f920a163d70000000000000000', 'hex'),
     'custom/backup.db.bak': Buffer.from('partial'),
@@ -87,6 +90,7 @@ test('index guard detects staged secrets and sensitive files without revealing c
     'config/.env.production': 'NOT_A_SECRET=1',
     'config/client.p12': 'fixture',
     'private.txt': '-----BEGIN ' + 'PRIVATE KEY-----\nfixture\n-----END ' + 'PRIVATE KEY-----',
+    'age-identity.txt': 'AGE-' + 'SECRET-KEY-1' + 'Q'.repeat(58),
     'config.js': `JWT_SECRET="${secret}"`,
     'provider.txt': 'ghp_' + 'A1'.repeat(18),
     '.env.example': 'JWT_SECRET="replace-with-a-random-secret"',
@@ -97,7 +101,7 @@ test('index guard detects staged secrets and sensitive files without revealing c
   fs.writeFileSync(path.join(directory, 'config.js'), 'working copy has no secret');
   const findings = await scanIndex(directory);
   assert.deepEqual(findings.map(item => item.name).sort(), [
-    'config/.env.production', 'config.js', 'config/client.p12', 'private.txt', 'provider.txt'
+    'age-identity.txt', 'config/.env.production', 'config.js', 'config/client.p12', 'private.txt', 'provider.txt'
   ].sort());
   const result = spawnSync(process.execPath, [path.join(__dirname, '..', 'scripts', 'check-sqlite-index.js')], {
     cwd: directory, env, encoding: 'utf8'

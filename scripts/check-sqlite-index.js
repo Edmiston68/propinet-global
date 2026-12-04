@@ -7,7 +7,7 @@ const journalHeader = Buffer.from('d9d505f920a163d7', 'hex');
 const suspiciousName = name => (
   /(?:\.db|\.sqlite3?|\.backup-[^/]*)(?:-(?:wal|shm|journal))?$/i.test(name)
   || /(?:\.db|\.sqlite3?)(?:\.(?:bak|backup|partial|tmp))(?:-(?:wal|shm|journal))?$/i.test(name)
-  || /(?:^|\/)\.propinet-sqlite-backup-[^/]*\.partial(?:-(?:wal|shm|journal))?$/i.test(name)
+  || /(?:^|\/)\.propinet-(?:sqlite-(?:backup|restore|decrypt)|encrypted-export)-[^/]*\.partial(?:-(?:wal|shm|journal))?$/i.test(name)
   || /(?:^|\/)\.[^/]+\.\d{8}T\d+Z-[^/]+\.partial(?:-(?:wal|shm|journal))?$/i.test(name)
 );
 
@@ -19,6 +19,7 @@ const sensitiveName = name => (
 
 const secretPatterns = [
   /-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----/,
+  /\bAGE[-]SECRET[-]KEY[-]1[A-Z0-9]{30,}\b/i,
   /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,255}\b/,
   /\bgithub_pat_[A-Za-z0-9_]{40,255}\b/,
   /\bAKIA[0-9A-Z]{16}\b/,
