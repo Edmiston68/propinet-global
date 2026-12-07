@@ -35,6 +35,71 @@ Render persistent disks are accessible to one service instance and prevent
 horizontal scaling. A redeploy stops the existing instance before starting its
 replacement, creating a short maintenance interval.
 
+The staging template requires a writable Linux mount at `/app/data` before
+SQLite is opened. This catches a missing mount but does not establish that it
+is the correct persistent Render disk or prevent a new database on an empty
+replacement disk. Verify disk identity, service-user ownership, existing data
+and restart persistence in an authorized staging rehearsal. Stop if the mount is
+missing or unexpected; do not write customer data to an ephemeral directory.
+
+### Four-blocker verification handover
+
+These are procedures for future separately authorized staging-only work, not
+permission to create, change, restart or deploy any service, write to R2, or
+send notifications. Use only a designated synthetic database and recipient.
+Record operators, scope, stop conditions, timestamps and protected evidence;
+never record secret values. Stop if account, service, disk, image, target or
+recovery access is ambiguous.
+
+Read-only check on 5 December 2026: Render CLI authentication succeeded, one
+workspace was accessible, and the active workspace listed no services,
+including previews. No actual staging service or disk configuration was
+verified; the owner must identify the intended account/workspace and service.
+The template's enabled scheduler starts a backup immediately, so its first
+startup can write to R2. Explicit authorization for that external write is
+required in addition to any staging deployment authorization.
+
+1. **R2 recovery:** Identify the approved account, endpoint, bucket, prefix,
+   least-privilege access, separate recovery host and independently held age
+   identity. After explicit authorization, use
+   `node scripts/run-sqlite-backup.js --source <synthetic-db> --dest-dir <backup-dir> --export-dir <encrypted-dir> --recipient <public-recipient> --transfer-command <absolute-r2-adapter>`
+   and retain the transfer receipt, snapshot start, ciphertext and plaintext
+   checksums in an independently protected inventory. On the separate recovery
+   host, use `node scripts/rehearse-encrypted-sqlite.js --download-command
+   <absolute-r2-adapter> --object-key <receipt-key> --identity <private-key-file>
+   --target <absent-isolated-target> --encrypted-sha256 <ciphertext-checksum>
+   --backup-sha256 <plaintext-checksum> --snapshot-start-ms <recorded-start>
+   --max-snapshot-age-seconds <limit> --max-restore-seconds <limit>
+   --check-readiness`. Verify restored synthetic marker and integrity as well
+   as readiness; keep the original and do not delete remote objects. Verify
+   account permissions, inventory completeness, lifecycle and recoverable
+   7/4/3 points separately; mock tests cannot establish them.
+2. **Render persistence:** Read-only, identify the exact staging service, disk
+   and region, mount, ownership, permissions and free space. Before an
+   authorized staging restart, record a synthetic marker and database integrity
+   and independently verify the disk identity. After the restart, verify the
+   same disk and marker, integrity, HTTP 200 readiness and independent alerts.
+   Stop if disk identity or recovery access cannot be established; a writable
+   mount alone is not sufficient.
+3. **Independent alerting:** After separate approval, assign independent
+   supervision and a controlled recipient. Configure and exercise readiness,
+   backup-age, backup/transfer, database and disk alerts, restart detection,
+   alert delivery failure and monitor-heartbeat failure. Record actual receipt,
+   escalation and recovery, not just adapter exit status. Monitor the monitor
+   from a separate failure domain.
+4. **Deployed rollback:** Identify immutable approved candidate and previous
+   image digests, compatible schema and matching known-good backup. Before any
+   authorized staging rollback, verify offline recovery access, stop all
+   database users, preserve the candidate database and sidecars, and use the
+   maintenance/restore sequence in the [backup guide](./DATABASE-BACKUP-RESTORE-GUIDE.md#3-offline-maintenance-and-restore).
+   Verify integrity, the expected pre-release synthetic marker, previous-image
+   HTTP readiness and preserved candidate-era data; document any reconciliation.
+   A local image or source-file hash does not identify a deployed image.
+
+For the RPO and RTO, independently time the complete provider-backed incident
+response from declaration through retrieval, restoration and compatible
+application readiness. A locally timed restore is not the complete RTO.
+
 ## 2. Fixed, prompted and excluded variables
 
 ### Safe fixed values in the template
@@ -44,6 +109,7 @@ replacement, creating a short maintenance interval.
 | `NODE_ENV` | `production` | Exercises production validation and fail-closed behavior. |
 | `DATABASE_BACKEND` | `sqlite` | PostgreSQL is excluded from this stage. |
 | `DATABASE_PATH` | `/app/data/propinet.db` | Uses the persistent disk mount. |
+| `REQUIRED_SQLITE_MOUNT_PATH` | `/app/data` | Refuses startup if the expected writable mount is absent. |
 | `BACKUP_DIR` | `/app/data/backups` | Temporary same-volume backup destination during first verification. |
 | `AUTHENTICATION_ENABLED` | `false` | Prevents customer account access until accepted. |
 | `MARKETPLACE_ENABLED` | `false` | Prevents listing/report/saved-item access until accepted. |
@@ -52,6 +118,12 @@ replacement, creating a short maintenance interval.
 | `PAYMENTS_COMPLIANCE_APPROVED` | `false` | No compliance activation. |
 | `PAYMENTS_VERIFICATION_TESTED` | `false` | No provider verification claim. |
 | `INVESTMENT_FEES_COMPLIANCE_APPROVED` | `false` | No investment-fee activation. |
+| `STAGING_EMAIL_ONLY` | `true` | Staging-only exception; requires customer and payment gates explicitly disabled and prevents SMS even if Twilio credentials are present. |
+| `BACKUP_ALERT_STATE_DIR` | `/app/data/backups` | Private persistent alert-deduplication state. |
+
+When staging backups are enabled, `BACKUP_DIR`, if set, must be the absolute
+`backups` directory beside the database; a conflicting value prevents startup.
+The encrypted export directory is `encrypted-backups` beside the database.
 
 ### Prompted privately in the Render dashboard
 
@@ -63,21 +135,22 @@ These values use `sync: false` and must never be committed to the Blueprint:
 | `ADMIN_EMAIL` | Sensitive operational value | Deliverable staging administrator address. |
 | `ADMIN_PASSWORD` | Secret | Unique staging value, at least 12 characters and at most 1024 UTF-8 bytes. |
 | `CORS_ORIGIN` | Configuration | Exact HTTPS staging frontend origin(s), comma-separated. |
-| `PUBLIC_SITE_URL` | Configuration | Trusted staging frontend origin for reset links; also payment-only if payments are later approved. |
-| `TRUST_PROXY` | Configuration | Leave unset until Render's actual proxy path is verified; then use only a bounded supported value. |
+| `PUBLIC_SITE_URL` | Configuration | Leave blank for now; reset links require a trusted staging frontend origin if separately approved. |
+| `TRUST_PROXY` | Configuration | Leave blank for now; any future value requires separate approval and verification of Render's actual proxy path. |
 | `RESEND_API_KEY` | Secret | Staging-only email provider key. |
 | `EMAIL_FROM` | Controlled configuration | Verified staging sender. |
-| `TWILIO_ACCOUNT_SID` | Sensitive | Staging account identifier. |
-| `TWILIO_AUTH_TOKEN` | Secret | Staging-only provider token. |
-| `TWILIO_FROM_NUMBER` | Controlled configuration | Verified staging sender in E.164 form. |
+| `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER` | Sensitive or secret | Outstanding; leave unconfigured until separately approved. |
 | `BACKUP_AGE_RECIPIENT` | Configuration | Public encryption recipient; keep the corresponding private identity outside the service. |
 | `BACKUP_ALERT_EMAIL` | Sensitive operational value | Owner-approved staging recovery alert recipient. |
 | `R2_ENDPOINT`, `R2_BUCKET_NAME`, `R2_BACKUP_PREFIX` | Configuration | Approved private backup destination and prefix. |
 | `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | Secret | Least-privilege staging backup credentials. |
 
-Render supplies `PORT`; do not hardcode it for the service. Current production
-startup validates both email and SMS notification configuration, so a staging
-service cannot become ready until both channels have valid staging values.
+Render supplies `PORT`; do not hardcode it for the service. The explicit
+staging email-only mode requires Resend and an administrator email but not
+Twilio. It refuses to start if any customer or payment gate is not explicitly
+disabled, and SMS remains disabled even with Twilio credentials. Do not set
+this staging exception on production: without it, production still requires
+both notification providers.
 
 ### Excluded variables
 
@@ -94,33 +167,76 @@ Do not configure any of the following in this staging Blueprint:
 
 1. Verify the selected Frankfurt region and `0.5c-512mb` plan against the
    provider's current offerings before any account-changing action.
-2. Verify the all-in cost and capacity of the selected plan and 1 GB disk.
+2. Verify that the selected plan and disk have sufficient capacity. Review
+   all-in costs and monitoring separately; a budget estimate alone must not
+   prevent necessary verification or block Gate 11.
 3. Identify the reviewed branch containing the complete release candidate and
    verify its exact revision and CI results.
 4. Approve staging operator accounts, secret-manager access and provider MFA.
-5. Define the HTTPS staging frontend origin for `CORS_ORIGIN` and
-   `PUBLIC_SITE_URL`.
-6. Approve staging-only Resend and Twilio sender/recipient configuration.
+5. Define the HTTPS staging frontend origin for `CORS_ORIGIN`. Leave
+   `PUBLIC_SITE_URL` and `TRUST_PROXY` blank for now.
+6. Approve the staging Resend sender and alert recipient; leave Twilio
+   outstanding until separately approved.
 7. Approve an encrypted off-volume backup destination and recovery arrangements.
 8. Record retention, incident contacts and rollback owner; verify the owner's
    24-hour RPO and 8-hour RTO targets.
 
-### Cost register — planning limits, not enforced caps
+### Cost register
 
-| Category | Monthly limit or preference | Cost risks and evidence required |
+The owner's later instruction sets maximum monthly budgets of $10 for
+Render, $2 combined for Resend and Twilio, and $2 for external backup
+storage. These limits supersede conflicting historical estimates below.
+Actual provider costs and enforcement remain unverified; do not authorize
+spending or create services from these estimates.
+
+| Category | Prior planning figure or preference | Cost risks and evidence required |
 |---|---|---|
-| Render hosting | $10 maximum | Render lists $7 for `0.5c-512mb` and $0.25/GB for persistent disk: $7.25 for one instance and 1 GB before workspace charges, taxes and usage. Workspace upgrades, extra services, increased disk and bandwidth can exceed the limit. Verify the actual workspace, accruals and applicable charges. |
-| Resend and Twilio combined | $2 maximum | Check both account plans, sender/number fees, message volume and taxes together. Provider prices and actual usage have not been verified. |
-| External backup storage | $2 maximum | Check storage, requests, retention, transfer/egress and taxes for the selected provider. No destination or price has been verified. |
+| Render hosting | Previously $10/month | Render lists $7 for `0.5c-512mb` and $0.25/GB for persistent disk: $7.25 for one instance and 1 GB before workspace charges, taxes and usage. Workspace upgrades, extra services, increased disk and bandwidth add costs. Verify the actual workspace, accruals and applicable charges. |
+| Resend and Twilio combined | Previously $2/month | Check both account plans, sender/number fees, message volume and taxes together. Provider prices and actual usage have not been verified. |
+| Cloudflare R2 | Previously $15/month | Owner revised the historical R2 allowance to $15/month on 4 December 2026. Actual account usage and billing status are unverified. |
+| External backup storage | Current ceiling: $2/month | R2 backup costs count toward this ceiling. Check storage, requests, retention, transfer/egress and taxes. |
 | Monitoring | Prefer free | Verify free-tier limits, alert delivery, usage and any overages before selection. No monitor has been configured. |
 
-These are separate limits; they are not an overall $10 budget. The Blueprint
-cannot enforce a spending ceiling across providers. Alerts may lag and do not
-necessarily stop charges. Do not incur charges or activate services under this
-preparation; arrange any enforceable provider-side limits, independent cost
-monitoring and stop/escalation procedure only after separate authorization.
-Prices are published estimates, not account-specific quotes; recheck
+The other table figures are historical estimates, not the current budget limits
+stated above; R2 backup charges count toward the $2 external-backup ceiling and
+must not be double-counted. An estimate
+alone does not establish actual cost or authorize spending.
+Security, data integrity, recovery capability and separate owner authorization
+for staging deployment remain mandatory. Document for each service fixed
+recurring fees, usage-based charges, whether it can safely be disabled,
+unexpected-charge risks and the person and method for monitoring usage and
+expenditure. Disabling a service must not weaken required recovery or security.
+Actual provider configuration and monitoring remain unverified. Alerts may lag
+and do not necessarily stop charges. This preparation does not authorize
+spending, service activation, provider changes or deployment; obtain separate
+authorization for those actions. Prices are published estimates, not
+account-specific quotes; recheck
 [Render pricing](https://render.com/pricing) before action.
+
+#### R2 backup estimate and account status
+
+On 4 December 2026, [Cloudflare's R2 pricing](https://developers.cloudflare.com/r2/pricing/)
+listed Standard storage at $0.015/GB-month, Class A requests at $4.50/million,
+and Class B requests at $0.36/million, with an account-wide monthly free tier
+of 10 GB-month, 1 million Class A and 10 million Class B requests. Direct R2
+egress is free; other metered services and taxes may add charges. Free-tier
+usage and billing-unit rounding are account-wide considerations.
+
+Illustration only: approximately 60 successful backups in 30 days, each
+100 MB encrypted, with one upload and one verification download each, add
+at most 6 GB of objects and about 60 Class A and 60 Class B requests before
+retries, restarts or recovery tests. If the account's Standard free allowances
+are otherwise unused, estimated incremental R2 charges are $0; actual
+database size, object retention, account usage and pricing are not verified.
+Without retention, storage keeps growing; neither the scheduler nor the
+Blueprint enforces a spending cap.
+
+The prior record identifies unverified R2 configuration and operational
+evidence, not a confirmed billing refusal or $10 R2 limit. The current session
+has no R2 configuration or credentials, so account restrictions, billing
+status and the cause of any earlier provider error cannot be determined.
+Cloudflare states that R2 requires an account subscription, including for
+free-tier usage; check the existing account without purchasing or upgrading.
 
 ### Creation safety
 
@@ -204,7 +320,8 @@ The staging blueprint opts in to the in-process scheduler. Before deploying,
 securely configure `BACKUP_AGE_RECIPIENT`, `BACKUP_ALERT_EMAIL`, and the five
 R2 environment variables documented in the backup guide. The bundled alert
 adapter uses the staging Resend configuration; its recipient and delivery must
-be approved and verified. Missing configuration prevents startup. The scheduler runs on the
+be approved and verified. `BACKUP_ALERT_STATE_DIR` must match the private
+backup directory. Missing configuration prevents startup. The scheduler runs on the
 same persistent SQLite disk, but external supervision, remote storage,
 notification delivery and recovery still require staging verification.
 
@@ -318,7 +435,7 @@ neither alternative is approved for execution.
 #### Prerequisites
 
 - Approve the exact scope, time window, named operators, independent verifier,
-  incident and rollback owners, stop conditions and cost limit.
+  incident and rollback owners, stop conditions and cost monitoring.
 - Approve a private storage destination in a separate failure domain, its
   region, retention, lifecycle, access restrictions, costs and recovery access;
   verify the recovery host is separate from the original host and volume.
@@ -380,8 +497,10 @@ neither alternative is approved for execution.
 
 Stop and record failure if access, transfer, retrieval, key recovery or
 monitoring fails; checksums differ; integrity, foreign keys, schema, synthetic
-records or readiness fail; the target exists; a target is exceeded; unexpected
-costs arise; or isolation is uncertain. Preserve evidence and local copies;
+records or readiness fail; the target exists; a recovery target is exceeded;
+or isolation is uncertain. Escalate unexpected costs according to the
+separately approved exercise scope, without treating an estimate alone as a
+technical failure. Preserve evidence and local copies;
 inspect uncertain uploads and partials under an approved procedure. Never
 overwrite or delete a live database or sidecars, and do not assume recovery
 access after shutdown. Any live-service rollback or activation requires a
@@ -405,13 +524,42 @@ Before a staging release:
 
 ## 6. Outstanding blockers
 
+The repository now includes a manual [CI-gated staging deployment workflow](./.github/workflows/staging-deploy.yml).
+It is not an authorization or a completed deployment. It runs only for the
+approved release branch through the protected `staging` GitHub environment,
+requires an explicit `DEPLOY-STAGING` confirmation, verifies that the requested
+40-character SHA is still the branch tip, requires a successful four-job CI run
+for that exact SHA, and supplies that SHA to the separately configured Render
+deploy hook. It waits for the Render API to report that deployment ID live at
+the requested commit before checking readiness and that authentication, marketplace and enquiries
+remain disabled. It checks that both public investment-opportunity and
+advertisement routes return the marketplace-disabled response. It also checks that payment and investment-fee controls remain
+disabled in the public catalog and that an unsigned payment webhook returns
+`503`.
+
+Before the workflow can be used, an authorized operator must configure the
+`RENDER_STAGING_DEPLOY_HOOK_URL` and `RENDER_STAGING_API_KEY` environment
+secrets, the `RENDER_STAGING_SERVICE_ID`, `RENDER_STAGING_OWNER_ID`, and
+`STAGING_API_ORIGIN` environment variables, and ensure the GitHub `staging`
+environment has the required reviewers. Independently approve and pin the
+service, owner and exact HTTPS origin. The API key must be able to read the
+service, its environment variables and deployment status; verify the minimum
+available permissions and API compatibility before use. The preflight rejects
+mismatches and unsafe feature settings, but does not establish disk isolation,
+credential separation, R2 isolation or independent monitoring. Those remain
+separate, unverified operational requirements. The Render service's first deployment
+still requires separate Gate 11 execution approval. No workflow has been
+dispatched by this preparation work. A queued response without a deployment ID
+or a timed-out request requires dashboard inspection before any retry; the
+request may still have initiated a deployment.
+
 | Blocker | Required approval/action | Verification |
 |---|---|---|
 | Region configuration unverified | Record the rationale for owner-selected Frankfurt. | Render service configuration and evidence record. |
-| Plan and cost unverified | Verify the owner-selected Starter plan, workload and all-in costs. | Render service plan and budget evidence. |
+| Plan capacity unverified | Verify the owner-selected Starter plan and workload capacity. | Render service plan and capacity evidence. Review costs and monitoring separately; an estimate alone is not a Gate 11 blocker. |
 | Release revision and CI | Verify the reviewed release branch and its exact revision. | Exact commit/revision and passing CI result. |
 | Staging frontend origin unknown | Provision/approve a separate Netlify staging context without production secrets. | Exact HTTPS origin and generated public API configuration. |
-| Staging secrets absent | Privately configure separate JWT/admin/email/SMS values. | Redacted environment register and successful production-mode startup. |
+| Staging secrets absent | Privately configure separate JWT/admin/email values; leave SMS outstanding. | Redacted environment register and successful production-mode staging startup. |
 | Proxy policy unknown | Inspect Render forwarded-header behavior without assuming a hop count. | Rate-limit and forwarded-HTTPS edge tests. |
 | Off-volume recovery unverified | Approve R2, or separately review implementation and explicitly approve an alternative destination; approve retention, restricted access and costs, and establish separate key custody and recovery. | Real transfer and later retrieval, protected checksums, and independent isolated restore without the original volume. |
 | Monitoring not connected | Approve alert channel and named recipients. | Trigger readiness, restart, disk and backup-age alerts. |

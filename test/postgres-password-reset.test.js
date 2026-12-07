@@ -6,6 +6,7 @@ const { Client, Pool } = require('pg');
 const bcrypt = require('bcryptjs');
 const { validateLocalConnection } = require('../src/postgres-local-db');
 const { PostgresDatabase } = require('../src/postgres-database');
+const { cleanupPostgres } = require('./postgres-test-helpers');
 
 const connectionString = process.env.TEST_POSTGRES_URL;
 const databaseName = process.env.TEST_POSTGRES_DATABASE;
@@ -30,19 +31,11 @@ test('PostgreSQL password reset is expiring, single-use, atomic and revokes sess
     LOCAL_POSTGRES_SCHEMA: schema
   });
   const admin = new Client({ connectionString });
-  await admin.connect();
   let database;
-  t.after(async () => {
-    try {
-      if (database) await database.close();
-    } finally {
-      try {
-        await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
-      } finally {
-        await admin.end();
-      }
-    }
-  });
+  let connected = false;
+  t.after(() => cleanupPostgres({ client: admin, connected, schemas: [schema], databases: database ? [database] : [] }));
+  await admin.connect();
+  connected = true;
   await admin.query(`CREATE SCHEMA "${schema}"`);
   await admin.query(`
     CREATE TABLE "${schema}".users (
@@ -74,6 +67,12 @@ test('PostgreSQL password reset is expiring, single-use, atomic and revokes sess
   const authPath = require.resolve('../src/auth');
   const originalLoad = Module._load;
   const originalJwtSecret = process.env.JWT_SECRET;
+  const originalAuthenticationEnabled = process.env.AUTHENTICATION_ENABLED;
+  process.env.AUTHENTICATION_ENABLED = 'true';
+  t.after(() => {
+    if (originalAuthenticationEnabled === undefined) delete process.env.AUTHENTICATION_ENABLED;
+    else process.env.AUTHENTICATION_ENABLED = originalAuthenticationEnabled;
+  });
   let createAuth;
   try {
     process.env.JWT_SECRET = randomBytes(32).toString('hex');

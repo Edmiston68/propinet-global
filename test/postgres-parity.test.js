@@ -8,6 +8,8 @@ const { once } = require('node:events');
 const { Client } = require('pg');
 const { test } = require('node:test');
 const createLocalPostgresDatabase = require('../src/postgres-local-db');
+const createAsyncDatabase = require('../src/async-database');
+const { cleanupPostgres } = require('./postgres-test-helpers');
 const { validateLocalConnection } = createLocalPostgresDatabase;
 
 const connectionString = process.env.TEST_POSTGRES_URL;
@@ -19,6 +21,26 @@ if (!['', 'true', 'false'].includes(requirePostgresTests)) {
 if (requirePostgresTests === 'true' && (!connectionString || !database)) {
   throw new Error('REQUIRE_POSTGRES_TESTS=true requires TEST_POSTGRES_URL and TEST_POSTGRES_DATABASE.');
 }
+
+test('PostgreSQL cleanup closes all resources even when schema deletion fails', async () => {
+  const calls = [];
+  const client = { query: async query => { calls.push(query); throw new Error('synthetic drop failure'); },
+    end: async () => { calls.push('end'); } };
+  await assert.rejects(cleanupPostgres({ client, connected: true,
+    schemas: ['propinet_test_first', 'propinet_test_second'],
+    databases: [{ close: async () => calls.push('close') }] }), /cleanup failed/);
+  assert.deepEqual(calls, ['close', 'DROP SCHEMA IF EXISTS "propinet_test_first" CASCADE',
+    'DROP SCHEMA IF EXISTS "propinet_test_second" CASCADE', 'end']);
+});
+
+test('PostgreSQL cleanup closes remaining resources and preserves schemas when worker close fails', async () => {
+  const calls = [];
+  await assert.rejects(cleanupPostgres({ connected: true, schemas: ['propinet_test_first'],
+    client: { query: async () => calls.push('drop'), end: async () => calls.push('end') },
+    databases: [{ close: async () => { calls.push('first'); throw new Error('synthetic close failure'); } },
+      { close: async () => calls.push('second') }] }), /cleanup failed/);
+  assert.deepEqual(calls, ['first', 'second', 'end']);
+});
 
 test('required PostgreSQL mode rejects missing test database configuration', () => {
   const environment = {
@@ -35,6 +57,20 @@ test('required PostgreSQL mode rejects missing test database configuration', () 
   assert.ifError(result.error);
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /REQUIRE_POSTGRES_TESTS=true requires TEST_POSTGRES_URL and TEST_POSTGRES_DATABASE/);
+});
+
+test('explicit SQLite selection rejects local PostgreSQL test settings', () => {
+  const environment = {
+    NODE_ENV: 'development',
+    DATABASE_BACKEND: 'sqlite',
+    DATABASE_PATH: '/unused/synthetic.sqlite',
+    LOCAL_POSTGRES_ENABLED: 'true',
+    LOCAL_POSTGRES_URL: 'postgresql://test:test@127.0.0.1/propinet_test_synthetic',
+    LOCAL_POSTGRES_DATABASE: 'propinet_test_synthetic',
+    LOCAL_POSTGRES_SCHEMA: 'propinet_test_synthetic'
+  };
+  assert.throws(() => createAsyncDatabase.resolveDatabaseConfig(environment),
+    /Local PostgreSQL test settings require the existing local PostgreSQL test adapter/);
 });
 
 const availablePort = async () => {
@@ -69,11 +105,10 @@ test('PostgreSQL schema initialization preserves circular foreign keys on reopen
   };
   validateLocalConnection(connectionString, { ...process.env, ...environment });
   const adminClient = new Client({ connectionString });
+  let connected = false;
+  t.after(() => cleanupPostgres({ client: adminClient, connected, schemas: [schema] }));
   await adminClient.connect();
-  t.after(async () => {
-    await adminClient.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
-    await adminClient.end();
-  });
+  connected = true;
   const originalEnvironment = Object.fromEntries(
     Object.keys(environment).map(name => [name, process.env[name]])
   );
@@ -284,11 +319,18 @@ test('local PostgreSQL backend preserves the API behavior exercised on SQLite', 
   );
 
   const adminClient = new Client({ connectionString });
+  let connected = false;
+  let serverProcess;
+  t.after(() => cleanupPostgres({ client: adminClient, connected, schemas: [schema], stop: async () => {
+    if (serverProcess && serverProcess.exitCode === null && serverProcess.signalCode === null) {
+      const exited = once(serverProcess, 'exit');
+      serverProcess.kill('SIGTERM');
+      const timer = setTimeout(() => serverProcess.kill('SIGKILL'), 3000);
+      try { await exited; } finally { clearTimeout(timer); }
+    }
+  } }));
   await adminClient.connect();
-  t.after(async () => {
-    await adminClient.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
-    await adminClient.end();
-  });
+  connected = true;
 
   const port = await availablePort();
   const baseUrl = `http://127.0.0.1:${port}`;
@@ -312,23 +354,19 @@ test('local PostgreSQL backend preserves the API behavior exercised on SQLite', 
       TWILIO_AUTH_TOKEN: '',
       TWILIO_FROM_NUMBER: ''
   };
+  delete serverEnvironment.DATABASE_BACKEND;
+  delete serverEnvironment.DATABASE_URL;
+  delete serverEnvironment.REQUIRED_SQLITE_MOUNT_PATH;
+  delete serverEnvironment.STAGING_BACKUP_ENABLED;
   const startServer = () => spawn(process.execPath, ['server.js'], {
     cwd: path.resolve(__dirname, '..'),
     env: serverEnvironment,
     stdio: ['ignore', 'ignore', 'pipe']
   });
-  let serverProcess = startServer();
+  serverProcess = startServer();
   let serverErrors = '';
   serverProcess.stderr.setEncoding('utf8');
   serverProcess.stderr.on('data', chunk => { serverErrors += chunk; });
-  t.after(async () => {
-    if (serverProcess.exitCode === null && serverProcess.signalCode === null) {
-      const exited = once(serverProcess, 'exit');
-      serverProcess.kill('SIGTERM');
-      await Promise.race([exited, new Promise(resolve => setTimeout(resolve, 3000))]);
-    }
-  });
-
   let ready = false;
   for (let attempt = 0; attempt < 100; attempt += 1) {
     if (serverProcess.exitCode !== null) break;

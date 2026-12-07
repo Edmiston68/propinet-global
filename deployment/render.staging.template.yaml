@@ -36,6 +36,8 @@ services:
         value: sqlite
       - key: DATABASE_PATH
         value: /app/data/propinet.db
+      - key: REQUIRED_SQLITE_MOUNT_PATH
+        value: /app/data
       - key: BACKUP_DIR
         value: /app/data/backups
       - key: STAGING_BACKUP_ENABLED
@@ -46,6 +48,8 @@ services:
         value: /app/scripts/backup-alert.js
       - key: BACKUP_ALERT_EMAIL
         sync: false
+      - key: BACKUP_ALERT_STATE_DIR
+        value: /app/data/backups
       - key: R2_ENDPOINT
         sync: false
       - key: R2_BUCKET_NAME
@@ -86,6 +90,8 @@ services:
         sync: false
       - key: EMAIL_FROM
         sync: false
+      - key: STAGING_EMAIL_ONLY
+        value: "true"
       - key: TWILIO_ACCOUNT_SID
         sync: false
       - key: TWILIO_AUTH_TOKEN

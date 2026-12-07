@@ -11,6 +11,73 @@ deployed services, or payment activation.
 remain historical records; no operational action is authorized by this review.
 Stop and await owner approval before any such action.
 
+**5 December recovery readiness:** Gate 11 remains closed. The 7/4/3 check is
+local and advisory, automatic deletion is disabled, and actual storage,
+billing, independent recovery, alert delivery and disk headroom remain
+unverified. The current owner instruction permits synthetic local exercises,
+not provider changes or deployment. See the
+[backup guide](./DATABASE-BACKUP-RESTORE-GUIDE.md#8-frequency-and-retention-recommended-starting-point).
+
+**5 December release-readiness continuation:** Gate 11 remains **CLOSED**.
+The closure investigation fixed conflicting staging backup-directory handling
+and notification redirect false-success locally; all four provider-dependent
+blockers remain open. See the [staging handover](./STAGING-RENDER-PREPARATION.md#four-blocker-verification-handover)
+for the remaining dependencies.
+Synthetic recovery passed with real age and mock R2; the two-image local drill
+passed HTTP 200 readiness and preserved candidate data. Neither establishes
+actual provider recovery, Render persistence, alert delivery or a deployed
+rollback. The rehearsal now rejects non-200 readiness responses and redirects;
+the historical recovery report is retained outside this release batch.
+
+Outstanding before relying on staging recovery or considering launch:
+operations requiring a staging deployment must follow separate authorization
+and applicable gate decisions.
+
+- [ ] Identify the correct Render staging service and persistent disk; establish
+      capacity and authorize a separate synthetic restart/persistence test.
+- [ ] Identify approved R2 storage, least-privilege access, independently held
+      keys and protected inventory; separately authorize a synthetic remote
+      write/readback and independent-host restore.
+- [ ] Designate independent monitoring, operators and recipients; separately
+      authorize configuration and controlled alert/escalation verification.
+- [ ] Approve exact immutable candidate and prior image identities, compatible
+      backup and candidate-data preservation; separately authorize a synthetic
+      deployed rollback and readiness check.
+- [ ] Demonstrate the 24-hour RPO and 8-hour RTO with provider-backed evidence.
+- [ ] Disposition the legacy-account and default-admin security issues, enforce
+      controlled pre-push artifact review, and obtain a current advisory review.
+
+These are outstanding requirements, not authorization to carry them out.
+No actual provider service, deployment, restart, notification, DNS, billing,
+customer data or payment change was made during this continuation.
+
+**Current financial policy:** The owner's later limits supersede the
+historical policy below: at most $10/month for Render, $2/month combined for
+Resend and Twilio, and $2/month for external backup storage. Actual charges
+and controls are unverified. No spending is authorized by this checklist.
+
+**Historical financial policy:** The previously recorded dollar amounts are
+planning estimates, not mandatory spending ceilings or Gate 11 conditions.
+Identify fixed fees, usage charges, optional services, unexpected-charge risks
+and how expenditure and usage will be monitored. A budget estimate alone must
+not prevent technically necessary verification or block Gate 11. Security,
+data integrity, recovery capability and renewed owner authorization for staging
+deployment remain mandatory. This policy does not authorize spending, provider
+changes, deployment or any other operational action.
+
+Financial review record:
+
+- [ ] Record fixed recurring fees and usage-based charges for each service,
+      including taxes, shared allowances, overages and unexpected charges.
+- [ ] Identify services or features that can be disabled safely, without
+      weakening required security, recovery or alerting.
+- [ ] Record the monitoring owner, dashboard or billing reports, review
+      frequency, alerting and escalation for usage and expenditure; distinguish
+      planned monitoring from controls actually configured and verified.
+- [ ] Record estimates and unknowns without using an estimate alone to block
+      necessary verification or Gate 11. Obtain separate authorization for
+      spending and other operational actions.
+
 The numbered sections 1–11 in this checklist are approval gates. Numbered
 sections in the preparation document are document sections, not gate numbers.
 
@@ -22,7 +89,7 @@ sections in the preparation document are document sections, not gate numbers.
 | Local and remote branch HEAD at verification | `aa0e66bd1898e33c7e79f53ed1a6f5276b3f7626` |
 | Owner-approved region | Frankfurt (Europe); service configuration unverified |
 | Owner-selected Web Service plan | Starter ($7/month compute); service configuration unverified |
-| Owner-approved hosting ceiling | $10/month maximum; all-in costs unverified |
+| Hosting budget | At most $10/month; all-in costs unverified |
 | Staging API architecture | One Render Docker Web Service using SQLite on persistent storage |
 | Initial feature state | Authentication, marketplace, enquiries and payments disabled |
 | PostgreSQL | Excluded from this staging phase |
@@ -72,19 +139,18 @@ sections in the preparation document are document sections, not gate numbers.
   create recurring costs. The smallest published tier is a price floor, not a
   capacity recommendation.
 - **Selected:** Starter compute at $7/month, a proposed 1 GB persistent disk,
-  and a maximum $10/month hosting budget. The prior compute-and-disk estimate
+  with a previously stated $10/month planning figure. The prior compute-and-disk estimate
   was $7.25/month before workspace fees, taxes, and usage overages. Current
   pricing, workspace plan, existing charges, taxes, workload suitability,
-  disk configuration, and compliance with the all-in ceiling remain
-  unverified.
+  disk configuration and all-in costs remain unverified.
 - **Risks if unresolved:** Service creation could produce unapproved charges;
   an undersized plan may fail under workload; an inappropriately sized disk may
   become full; disk capacity cannot be relied on to reduce after creation.
 - **Additional spending or external account access:** **Yes.** The owner
-  selected the plan and ceiling; actual all-in costs and permission to proceed
-  with account-changing actions remain subject to Gate 10 conditions.
+  selected the plan; actual all-in costs and permission to proceed with
+  account-changing actions remain subject to owner authorization.
 - **Evidence/record required:** Current quote/price, plan, region, disk size,
-  monthly budget ceiling, approver, and date.
+  fixed and usage charges, monitoring approach, approver, and date.
 
 ## 3. Approved staging frontend and API domains
 
@@ -195,8 +261,8 @@ sections in the preparation document are document sections, not gate numbers.
   spending. This is distinct from the rehearsal plan's proposed encryption
   before transfer; neither alternative is approved for execution.
 - **Cost consideration:** The previously estimated Starter service and 1 GB
-  disk total $7.25/month before other charges, leaving $2.75 under the
-  $10/month ceiling. [Backblaze B2](https://www.backblaze.com/pricing.md) is
+  disk total $7.25/month before other charges. The current hosting ceiling is
+  $10/month. [Backblaze B2](https://www.backblaze.com/pricing.md) is
   one possible storage provider, not an approved selection; it publishes a
   first 10 GB free allowance and usage charges, with rates that may vary by
   region. Actual account eligibility, storage location, transfers, taxes,
@@ -418,10 +484,19 @@ sections in the preparation document are document sections, not gate numbers.
   backup destination and key custody, independent scheduler/alert supervision,
   disk access and a recoverability rehearsal. Render Blueprint validation
   returned `need_payment_info`; the owner must resolve billing privately.
-- **Cost boundaries:** Hosting maximum $10/month; Resend and Twilio combined
-  maximum $2/month; external backup storage maximum $2/month; prefer free
-  monitoring. These are planning limits, not provider-enforced caps. See the
+- **Current cost policy:** The approved monthly ceilings are $10 for hosting,
+  $2 combined for communications, and $2 for external backups, including R2
+  backup charges. The earlier $15 R2 figure is historical. Assess fixed fees,
+  usage, optional services, surprise charges and
+  monitoring without blocking necessary verification or Gate 11 on an
+  estimate alone. Separate spending and operational authorization is still
+  required. See the
   [cost register](./STAGING-RENDER-PREPARATION.md#cost-register--planning-limits-not-enforced-caps).
+- **Historical R2 budget revision, 4 December 2026:** The owner previously
+  recorded a $15/month R2 allowance and a separate $2 backup ceiling; the later
+  $2/month external-backup ceiling supersedes that allowance for backups.
+  The earlier `need_payment_info` result above
+  concerns Render, not a confirmed R2 billing restriction.
 - **Historical owner approval:** The owner communicated bounded staging infrastructure
   approval, selecting Frankfurt, Starter and a $10/month hosting ceiling.
   The expanded 3 December authorization included staging deployment but did
@@ -439,8 +514,8 @@ sections in the preparation document are document sections, not gate numbers.
 - **Risks if unresolved:** Infrastructure may be created with an unapproved
   region, plan, budget, access model, or secret set; spending and security
   ownership may be unclear.
-- **Outstanding conditions:** Verify workspace charges, taxes and other costs
-  against the $10/month ceiling, provide billing through the provider, establish
+- **Outstanding conditions:** Review workspace charges, taxes and other costs
+  and their monitoring, provide billing through the provider only with separate authorization, establish
   access restrictions, and select backup and alert destinations. The earlier
   review recorded that no staging infrastructure had been created; its current
   state has not been provider-verified in this documentation review.
@@ -448,10 +523,11 @@ sections in the preparation document are document sections, not gate numbers.
   authorized staging expenditure was bounded; provider charges remain
   unverified and new operational actions require owner approval.
 - **Evidence/record required:** Exact approved scope, account/owner, plan,
-  region, budget ceiling, commit, operator, approver, date, and expiry or
+  region, cost monitoring, commit, operator, approver, date, and expiry or
   revocation condition.
-- **Evidence available:** The owner identified Frankfurt, Starter and the
-  $10/month ceiling, and communicated that Gates 1–9 were completed.
+- **Evidence available:** The owner identified Frankfurt and Starter, previously
+  stated a $10/month ceiling, and communicated that Gates 1–9 were completed.
+  The ceiling is historical and no longer mandatory.
   Individual gate dates and supporting evidence are not recorded. Render's
   published pricing lists $7/month for the selected compute tier and
   $0.25/GB/month for a persistent disk: a 1 GB disk yields an estimated
@@ -496,6 +572,17 @@ sections in the preparation document are document sections, not gate numbers.
   test matrix, synthetic-account/recipient authorization, observation plan,
   stop conditions, expected gates, backup/restore evidence, rollback result,
   approver, and date.
+- **Local deployment control prepared:** The manual
+  [staging workflow](./.github/workflows/staging-deploy.yml) requires the
+  protected `staging` environment, an explicit `DEPLOY-STAGING` confirmation,
+  exact release-branch SHA matching, successful four-job CI for that SHA, and a
+  parsed Blueprint check that staging remains one-instance SQLite with all
+  authentication, marketplace, enquiry, payment and investment-fee gates false
+  before a Render deployment hook can be called. Its post-deploy check verifies
+  readiness, the disabled launch features, disabled payment catalog state and a
+  `503` response from the unsigned payment webhook. The workflow has not been
+  dispatched. The Render hook, exact staging HTTPS origin, and GitHub
+  environment reviewer configuration remain external dependencies.
 
 ## Security evidence gates (3 December 2026)
 
@@ -545,7 +632,7 @@ state, production secrets, or customer traffic.
 | Item | Decision | Approver | Date | Conditions/evidence |
 |---|---|---|---|---|
 | 1. Render region | COMPLETE — owner reported | Owner | Not recorded | Frankfurt selected; rationale not recorded |
-| 2. Plan and disk budget | COMPLETE — owner reported | Owner | Not recorded | Starter and $10 ceiling selected; all-in cost unverified |
+| 2. Plan and disk budget | COMPLETE — owner reported | Owner | Not recorded | Starter selected; current hosting ceiling is $10/month; all-in cost unverified |
 | 3. Staging domains | COMPLETE — owner reported | Owner | Not recorded | Exact origins not recorded |
 | 4. Operators and access | COMPLETE — owner reported | Owner | Not recorded | Role and access details not recorded |
 | 5. Resend and Twilio | COMPLETE — owner reported | Owner | Not recorded | Provider and sender details not recorded |

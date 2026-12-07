@@ -4,6 +4,52 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
+const { hasWritableMount, validateSqliteMount } = require('../src/sqlite-mount-check');
+
+test('mount detection requires an exact writable mount, including escaped paths', () => {
+  const info = '42 1 0:42 / /app/data rw,nosuid - ext4 /dev/example rw\n'
+    + '43 1 0:43 / /app/with\\040space ro - ext4 /dev/example ro\n';
+  assert.equal(hasWritableMount(info, '/app/data'), true);
+  assert.equal(hasWritableMount(info, '/app/data/nested'), false);
+  assert.equal(hasWritableMount(info, '/app/with space'), false);
+  assert.equal(hasWritableMount(info.replace(' ro -', ' rw -'), '/app/with space'), true);
+});
+
+test('mount guard rejects invalid database placement and absent mounts', t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'propinet-mount-test-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  assert.doesNotThrow(() => validateSqliteMount({}));
+  assert.throws(() => validateSqliteMount({
+    REQUIRED_SQLITE_MOUNT_PATH: directory,
+    DATABASE_BACKEND: 'sqlite',
+    DATABASE_PATH: path.join(directory, 'nested', 'db.sqlite')
+  }), /directly inside/);
+  assert.throws(() => validateSqliteMount({
+    REQUIRED_SQLITE_MOUNT_PATH: directory,
+    DATABASE_BACKEND: 'sqlite',
+    DATABASE_PATH: path.join(directory, 'db.sqlite')
+  }), /missing or not writable/);
+});
+
+test('server refuses a missing required mount before creating the database', t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'propinet-mount-startup-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const database = path.join(directory, 'db.sqlite');
+  const result = spawnSync(process.execPath, [path.resolve(__dirname, '../server.js')], {
+    cwd: directory,
+    env: {
+      PATH: process.env.PATH, NODE_ENV: 'development',
+      PROPINET_LOCAL_DEVELOPMENT: 'true', HOST: '127.0.0.1',
+      DATABASE_BACKEND: 'sqlite', DATABASE_PATH: database,
+      REQUIRED_SQLITE_MOUNT_PATH: directory
+    },
+    encoding: 'utf8',
+    timeout: 10000
+  });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /Required SQLite mount is missing or not writable/);
+  assert.equal(fs.existsSync(database), false);
+});
 
 test('staging application starts and stops its scheduler on the SQLite disk', async t => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'propinet-staging-backup-startup-'));
@@ -35,6 +81,7 @@ test('staging application starts and stops its scheduler on the SQLite disk', as
       PATH: `${directory}:${process.env.PATH}`, TMPDIR: directory, NODE_ENV: 'development',
       PROPINET_LOCAL_DEVELOPMENT: 'true', HOST: '127.0.0.1', PORT: '0',
       DATABASE_BACKEND: 'sqlite', DATABASE_PATH: path.join(directory, 'source.db'),
+      BACKUP_DIR: path.join(directory, 'backups'),
       STAGING_BACKUP_ENABLED: 'true', BACKUP_AGE_RECIPIENT: 'age1synthetic',
       BACKUP_ALERT_COMMAND: alert, TEST_SERVER: server
     },
@@ -58,6 +105,90 @@ test('staging application starts and stops its scheduler on the SQLite disk', as
   assert.equal(messages[0].transfer, path.resolve(__dirname, '../scripts/transfer-r2-backup.js'));
   assert.equal(messages[0].alert, alert);
   assert.equal(messages[0].interval, 43200);
+});
+
+test('production-mode staging starts without Twilio while customer features remain disabled', async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'propinet-staging-email-startup-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const alert = path.join(directory, 'alert');
+  fs.writeFileSync(alert, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  fs.writeFileSync(path.join(directory, 'age'), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  const server = path.resolve(__dirname, '../server.js');
+  const script = `
+    const Module = require('node:module');
+    const original = Module._load;
+    Module._load = function(request, parent, isMain) {
+      if (parent?.filename === process.env.TEST_SERVER && request === './scripts/transfer-r2-backup') return { createAdapter() {} };
+      if (parent?.filename === process.env.TEST_SERVER && request === './scripts/schedule-sqlite-backup') return {
+        startScheduler() {
+          process.send('started');
+          return { async stop() { return true; } };
+        }
+      };
+      return original.call(this, request, parent, isMain);
+    };
+    require(process.env.TEST_SERVER);
+  `;
+  const child = spawn(process.execPath, ['-e', script], {
+    cwd: directory,
+    env: {
+      PATH: `${directory}:${process.env.PATH}`, NODE_ENV: 'production', HOST: '127.0.0.1', PORT: '0',
+      JWT_SECRET: 'synthetic-unique-secret-for-production-staging-tests',
+      ADMIN_EMAIL: 'admin@propinet.test', ADMIN_PASSWORD: 'synthetic-password-for-staging-tests',
+      CORS_ORIGIN: 'https://staging.propinet.test', RESEND_API_KEY: 'synthetic-key',
+      EMAIL_FROM: 'noreply@propinet.test', STAGING_EMAIL_ONLY: 'true',
+      AUTHENTICATION_ENABLED: 'false', MARKETPLACE_ENABLED: 'false', ENQUIRIES_ENABLED: 'false',
+      PAYMENTS_ENABLED: 'false', DATABASE_BACKEND: 'sqlite', DATABASE_PATH: path.join(directory, 'source.db'),
+      STAGING_BACKUP_ENABLED: 'true', BACKUP_AGE_RECIPIENT: 'age1synthetic',
+      BACKUP_ALERT_COMMAND: alert, TEST_SERVER: server
+    },
+    stdio: ['ignore', 'ignore', 'pipe', 'ipc']
+  });
+  let errors = '';
+  let started = false;
+  child.stderr.on('data', data => { errors += data; });
+  child.on('message', message => { if (message === 'started') { started = true; child.kill('SIGTERM'); } });
+  const outcome = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('Application did not shut down.')); }, 10000);
+    child.once('error', error => { clearTimeout(timer); reject(error); });
+    child.once('close', (code, signal) => { clearTimeout(timer); resolve({ code, signal }); });
+  });
+  assert.equal(started, true, errors);
+  assert.equal(outcome.signal, null);
+  assert.equal(outcome.code, 0, errors);
+});
+
+test('staging startup rejects a backup directory inconsistent with its SQLite disk', t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'propinet-staging-backup-path-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const alert = path.join(directory, 'alert');
+  fs.writeFileSync(alert, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  fs.writeFileSync(path.join(directory, 'age'), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  const server = path.resolve(__dirname, '../server.js');
+  const script = `
+    const Module = require('node:module');
+    const original = Module._load;
+    Module._load = function(request, parent, isMain) {
+      if (parent?.filename === process.env.TEST_SERVER && request === './scripts/transfer-r2-backup') return { createAdapter() {} };
+      return original.call(this, request, parent, isMain);
+    };
+    require(process.env.TEST_SERVER);
+  `;
+  const result = spawnSync(process.execPath, ['-e', script], {
+    cwd: directory,
+    env: {
+      PATH: `${directory}:${process.env.PATH}`, TMPDIR: directory, NODE_ENV: 'development',
+      PROPINET_LOCAL_DEVELOPMENT: 'true', HOST: '127.0.0.1', PORT: '0',
+      DATABASE_BACKEND: 'sqlite', DATABASE_PATH: path.join(directory, 'source.db'),
+      STAGING_BACKUP_ENABLED: 'true', BACKUP_AGE_RECIPIENT: 'age1synthetic',
+      BACKUP_DIR: path.join(directory, 'other-backups'),
+      BACKUP_ALERT_COMMAND: alert, TEST_SERVER: server
+    },
+    encoding: 'utf8',
+    timeout: 5000
+  });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /BACKUP_DIR must match the staging SQLite backup directory/);
 });
 
 test('bundled recovery alert requires a recipient before staging startup', t => {

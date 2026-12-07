@@ -4,6 +4,40 @@ Applies to the interim single-instance SQLite deployment. Never run these
 steps against a real database until you have rehearsed them on a throwaway
 copy that contains dummy data.
 
+## Owner's recovery checklist
+
+This is an incident guide, not permission to deploy or change a provider.
+The independent recovery machine, protected inventory, alerts and access
+described below are not yet configured or verified.
+
+1. Contact the designated recovery operator. Record the time and what failed.
+   If the API or disk may be damaged, do not restart repeatedly, delete files,
+   replace the disk or change DNS. Preserve the existing database and its
+   WAL/SHM files; they may contain the newest changes.
+2. On the separate recovery machine, the operator obtains the encrypted
+   backup from the approved storage using independently held access, the
+   private age identity, and the separately protected inventory containing the
+   backup's date, object key and two SHA-256 checksums. Never send the private
+   key in chat, place it on Render, or use untrusted checksums.
+3. The operator retrieves, decrypts and restores into a new isolated file
+   using section 2. Verify both checksums, SQLite integrity and foreign keys,
+   then test the matching application version on an isolated copy. If any
+   step fails, stop and alert the owner; try an older independently verified
+   point without deleting or overwriting anything.
+4. Record the recovered snapshot time and duration. Changes made after that
+   snapshot may be lost. Compare the age and total recovery time against the
+   owner's approved recovery objectives; a successful download alone is not
+   a successful recovery.
+5. Before restoring service, obtain separate owner approval. The operator
+   must stop and verify all database writers, preserve the original database
+   and sidecars, follow section 3, and validate the recovered service before
+   allowing traffic. Do not enable payments or customer features as part of
+   recovery without separate approval.
+
+If storage access, the identity, the protected inventory, compatible
+application code or the operator is unavailable, independent recovery is
+blocked; contact the owner and do not claim recovery succeeded.
+
 ## Files to know
 
 | File | What it is | May be deleted? |
@@ -11,7 +45,7 @@ copy that contains dummy data.
 | `propinet.db` | The database. | **Never** delete or overwrite it without a verified backup and a preserved copy. |
 | `propinet.db-wal`, `propinet.db-shm` | SQLite WAL sidecars. They hold recent writes. | No. Remove only when restoring, and only with the database stopped and preserved. |
 | `propinet.db.instance-lock` | One-process lock sidecar. Not data. | Only when stale (see below). |
-| `backups/*.sqlite` | Backups made by the script. | Only under the retention policy. |
+| `backups/*.sqlite` | Backups made by the script. | No deletion is authorized by the current recovery preparation or advisory retention plan. |
 
 ## 1. Create a backup
 
@@ -138,7 +172,7 @@ before transfer; inspect both local files and do not treat them as a matching
 pair. A cleanup failure also fails the job; inspect the directory for a
 published file and sensitive partials before retrying.
 
-The job lock prevents overlapping instances and applied retention using the
+The job lock prevents overlapping instances and advisory retention planning using the
 same backup directory, but does not coordinate manual backup commands. A crash may leave
 a stale `.propinet-backup-job.lock`; verify no job is running before removing
 only that lock. Serialize all backup and retention operations. The export
@@ -159,13 +193,21 @@ credentials. An optional Cloudflare R2 adapter is included at
 `R2_BACKUP_PREFIX`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` securely in
 the backup process environment, then select its absolute path as the transfer
 command. The endpoint must be a Cloudflare account HTTPS R2 endpoint; region
-is `auto`. Provision bucket-scoped credentials separately. Uploads use
+is `auto`. Credentials must not be blank or contain surrounding whitespace.
+Provision bucket-scoped credentials separately. Uploads use
 conditional creation and downloads verify stored SHA-256 metadata; the job
 also verifies downloaded ciphertext against its independently recorded digest.
 No R2 account, destination, credentials, lifecycle or retention policy is
 configured by this repository. Local tests use a mock; remote availability, access controls, retention,
 failure domains and future retrieval remain unverified. A failed transfer can
 leave a remote object; the local backup and encrypted copy are preserved.
+After a successful readback, the job writes a mode-0600
+`<backup>.receipt.json` beside the local backup with the snapshot time, local
+filenames, both checksums and object key. If receipt creation fails, the job
+fails and preserves the copies. An interrupted write may leave an incomplete
+receipt. The receipt is neither signed nor independently replicated; losing
+or modifying the volume may lose or invalidate the recovery inventory.
+Protect and independently retain the inventory before relying on recovery.
 
 An optional long-running scheduler is available:
 `node scripts/schedule-sqlite-backup.js --source <database> --dest-dir <directory> --export-dir <directory> --recipient <age-public-key> --interval-seconds <seconds>`.
@@ -180,7 +222,7 @@ responses as transient. Ambiguous failures may leave an uploaded object, and
 a retry creates another unique object; neither local copy is removed.
 Optional `--pause-writes`, `--transfer-command <absolute-path>`
 and `--alert-command <absolute-path>` select the features above. The alert
-adapter receives only `sqlite_backup_failed` and must independently notify an
+adapter receives `sqlite_backup_failed` and `sqlite_backup_size_high` and must independently notify an
 approved operator using externally configured credentials. Backup and alert
 failures are logged; alert failure is reported separately. Use an independent
 monitor for process death, hangs, stale backups, missing success events, alert
@@ -199,11 +241,36 @@ It selects the bundled `scripts/backup-alert.js` adapter, which uses the
 existing Resend configuration to notify the approved `BACKUP_ALERT_EMAIL`.
 Set `BACKUP_AGE_RECIPIENT`, `BACKUP_ALERT_EMAIL`, and all five R2 variables
 securely before startup. Other deployments can supply a different executable
-absolute `BACKUP_ALERT_COMMAND`. On startup, `age` checks the public recipient
+absolute `BACKUP_ALERT_COMMAND`. For the bundled adapter,
+`BACKUP_ALERT_STATE_DIR` must be the private backup directory. On startup, `age` checks the public recipient
 by encrypting empty input; no private key or provider access is needed. Missing or invalid
 configuration fails application startup rather than silently disabling backup.
 The service creates private `backups` and `encrypted-backups` directories next
 to the database. Other deployments remain unchanged unless explicitly opted in.
+Successful cycles retain both the local SQLite backup and encrypted export;
+neither the scheduler nor the staging template prunes them. The legacy local pruning
+script is now dry-run only and does not delete SQLite backups, encrypted exports or R2 objects. Without
+an approved and verified retention procedure for all copies and independent
+disk-space alerts, these files can fill the persistent disk and interrupt
+database writes. Do not delete copies merely to reclaim space: first confirm
+the approved retention policy and recoverable off-volume backups.
+At 16 MiB or more per encrypted snapshot the scheduler logs
+`sqlite_backup_size_high` and calls the alert adapter with that event. A missing
+or failed alert is logged separately and the cycle reports failure; status
+records `sqlite_backup_alert_failed`, even when the backup itself succeeded.
+A failed alert on a transient attempt also leaves the cycle unhealthy after a
+successful retry. A later successful cycle can overwrite that status, so
+independently monitor and retain alert-failure events. This is a planning warning, not a
+limit, deletion trigger, R2 account-wide storage monitor or billing alert.
+The bundled adapter records successful Resend acceptance in its private state
+directory and suppresses repeats of the same event and recipient for 24 hours.
+Different events or recipients are independent; failed delivery is not
+suppressed. Acceptance is not proof of receipt. Concurrent attempts or stale
+alert lock files fail explicitly; inspect the process and state before any
+lock cleanup. State corruption, clock rollback, disk failure or inaccessible
+state also fails the alert and must be monitored independently. A custom alert
+adapter must implement its own deduplication. Separate monitoring hosts need
+their own persistent private state; deduplication is not shared across hosts.
 An exclusive `<database>.backup-scheduler-lock` prevents a second cooperating
 scheduler. A crash can leave this lock and worker or backup-operation locks:
 confirm every old process has stopped and inspect recovery state before
@@ -217,13 +284,33 @@ directory. It records running, failure or completed local/transfer status. An
 independent monitor can run
 `node scripts/sqlite-backup-status.js --status-file <file> --max-age-seconds <seconds> [--require-transfer]`.
 Missing, running, failed, stale, future-dated, malformed or wrong-scope status
-exits nonzero; choose the maximum age to account for the configured interval
+exits nonzero, including nonpositive status timestamps or, when snapshot-age
+checking is requested, nonpositive snapshot timestamps; choose the maximum age to account for the configured interval
 and worker deadline. Status writing fails rather than overwriting unrelated
 existing files. Alert independently on `sqlite_backup_status_failed` and on
 monitor or filesystem failure: an unwritable status file can retain an earlier
 success until it expires. A recent status is not proof the scheduler remains
 alive or that remote storage remains accessible. Status and alerts are not
 configured or provider-tested.
+
+For an independently scheduled freshness-only check, run
+`node scripts/check-backup-freshness.js --status-file <absolute-file> --max-age-seconds <seconds> --max-snapshot-age-seconds <seconds> --alert-command <absolute-path>`.
+It requires a verified transfer and both heartbeat and snapshot age limits,
+reports a nonzero result and invokes the alert adapter on missing, failed,
+invalid or overdue status. A running job can use its last successful transfer
+for up to 11 minutes; a first run with no successful transfer is unhealthy.
+Choose age limits consistent with the 12-hour schedule, 10-minute worker
+deadline and approved recovery-point objective. The command reports whether
+the alert adapter completed, not recipient delivery. Monitor its exit status,
+execution heartbeat and alert failures separately.
+
+An external scheduler must have a securely provided, current status file and
+its own protected alert configuration and state. A file on the service's
+private Render disk is not automatically accessible from an independent host;
+no status export or external scheduler is created by this repository. Ensure
+missing or stale status exports are detected, supervise the monitor itself,
+and verify end-to-end delivery. Do not claim independent monitoring until that
+path has been approved and tested.
 
 For an independently scheduled health check, run
 `node scripts/check-recovery-health.js --database <file> --status-file <file> --max-age-seconds <seconds> --max-snapshot-age-seconds <seconds> --min-free-bytes <bytes> --alert-command <absolute-path> --require-transfer`.
@@ -234,7 +321,9 @@ supervised and monitored; it cannot report its own death or an application
 restart. Configure a separate process/restart monitor, disk threshold, alert
 destination and escalation path after authorization. Integrity checks on a live
 database consume resources and must be scheduled appropriately. Local tests
-use a synthetic alert adapter, not an actual notification service.
+use a synthetic alert adapter, not an actual notification service. Provider
+redirects are treated as delivery failures; provider acceptance alone does not
+prove that a recipient received the alert.
 
 The optional `--max-snapshot-age-seconds` check uses the conservative recorded
 start time of the snapshot, not completion time, to detect an older recovery
@@ -244,13 +333,27 @@ rehearsal from incident declaration to verified service readiness. Compare both
 measurements with owner-approved RPO/RTO targets; synthetic local timings are
 not provider evidence.
 
+Retention planning reports `verifiedLocalBytes` for validated backup,
+encrypted-export and receipt sets; it does not include unrelated or interrupted
+files and is not a disk usage or provider billing total. Use the independent
+free-space check and an owner-approved threshold to monitor actual disk
+headroom. Automatic deletion remains disabled: local receipts alone cannot
+prove an independent recoverable copy. Investigate capacity and obtain
+separate approval for a verified retention procedure before removing anything.
+
 For a limited local decryption-and-restore rehearsal, use
 `node scripts/rehearse-encrypted-sqlite.js --encrypted <file> --identity <private-key-file> --target <absent-isolated-file> --encrypted-sha256 <hash> --backup-sha256 <hash> --snapshot-start-ms <recorded-epoch-ms> --max-snapshot-age-seconds <seconds> --max-restore-seconds <seconds>`.
 Alternatively, replace `--encrypted <file>` with `--download-command <absolute-adapter-path> --object-key <recorded-key>` to include retrieval through the trusted transfer adapter. The download is checked against the recorded ciphertext checksum before decryption.
+Add `--alert-command <absolute-path>` to report rehearsal failures through a
+trusted executable receiving `sqlite_restore_rehearsal_failed`. The executable
+must have its own notification configuration on the recovery machine. An alert
+failure is reported along with the restore failure; argument parsing failures,
+process death and a missing scheduled run need independent monitoring.
 Add `--check-readiness` for synthetic data only: it starts the application on
 loopback with disabled feature gates using a temporary copy of the restored
-database, checks `/api/ready`, and shuts it down. Startup migrations modify
-that copy, not the restored file. The report's duration includes this check
+database, requires a direct HTTP 200 and a ready response from `/api/ready`
+without following redirects, and shuts it down. Startup migrations modify that
+copy, not the restored file. The report's duration includes this check
 when selected, but does not measure a staging deployment or a full incident.
 It verifies both checksums and SQLite integrity and reports the snapshot age
 and elapsed local restore time. Exceeding either limit fails; a restored file
@@ -258,6 +361,9 @@ is retained for inspection. Use the `snapshotStartedAt` recorded with that
 specific backup, protected against tampering. This timing excludes incident
 response, production-mode startup and image selection and therefore
 is not an end-to-end RTO or proof of a provider recovery point.
+The rehearsal also fails if the system clock is earlier at completion than
+at the start, preserving the restored target. It cannot detect every clock
+adjustment or establish clock accuracy.
 
 Set cadence and monitoring thresholds according to the approved RPO. Logs contain
 paths and checksums; restrict access and do not supply private keys as arguments.
@@ -381,7 +487,10 @@ crash, `kill -9`, out-of-memory kill or host failure:
 - Run the verification command from section 2 against the restored file.
 - Compare table row counts and the newest record timestamps with the values
   you recorded before the incident or from the backup.
-- Sign in with a test account, open the listings page and search once.
+- With authentication and marketplace disabled, verify `/api/launch-config`
+  still reports them disabled and their protected routes remain unavailable.
+  Test sign-in and listings only in a separately authorized isolated
+  environment where those features are intentionally enabled.
 - Keep the preserved folder; delete it only after the owner confirms the
   restore.
 
@@ -409,6 +518,208 @@ crash, `kill -9`, out-of-memory kill or host failure:
   remain provider-dependent operations requiring separate authorization.
 
 ## 8. Frequency and retention (recommended starting point)
+
+### Capacity forecast and proposed retention, 5 December 2026
+
+The owner requested 7 daily, 4 weekly and 3 monthly backups, encrypted
+off-site storage, integrity checks, owner failure alerts and monthly isolated
+test restores. **This policy is not fully implemented or operationally verified.**
+The existing scheduler runs every 12 hours and retains its local files; the
+existing pruning command does not implement this policy or clean R2 objects.
+Do not treat the requested counts as an active deletion policy.
+
+`node scripts/backup-retention.js --backup-dir <directory> --encrypted-dir <directory>`
+produces an advisory plan only; it has no delete option. For the current UTC
+day and six preceding UTC days, the current Monday-start UTC week and three
+preceding weeks, and the current UTC month and two preceding months, it picks
+the newest recorded snapshot in each populated period. A snapshot can cover
+multiple periods. Missing periods are reflected in the `available` counts,
+not manufactured; the latest locally checked point remains selected even
+when all periods are empty. This does not guarantee seven, four and three
+available recovery points.
+
+The planner takes the backup job lock, validates receipt format and times,
+checks every listed local SQLite snapshot and both local checksums, and
+refuses missing receipts, malformed receipts, SQLite sidecars and recognized
+interrupted partials. It cannot verify current R2 contents, account-wide usage,
+billing, receipt authenticity, decryption or independent recoverability. Its
+candidate list is **not authorization to delete**. It does not account for
+unlisted remote objects or non-cooperating writers. Failed jobs and older
+backups without receipts require investigation, not automatic deletion. No
+automated cleanup or protected proof of the last independently restored
+backup exists.
+
+For a separately supervised local check, run
+`node scripts/check-backup-retention.js --backup-dir <directory> --encrypted-dir <directory> --alert-command <absolute-path>`.
+It exits nonzero and calls the alert adapter with `sqlite_retention_incomplete`
+when local periods are missing, or `sqlite_retention_check_failed` if local
+verification fails. Even when all 7/4/3 local periods are present it exits
+nonzero with `sqlite_retention_recovery_unverified`: it cannot establish
+current remote availability, independently protected checksums or successful
+decryption. The separate planner returns `recoveryVerified: false`. Alert
+delivery failure is reported too. The current UTC day, week or month can
+be empty until that period's first snapshot; a new installation also needs
+time to accumulate historical periods. Schedule checks after an expected
+snapshot and treat missing historical periods as a real coverage gap rather
+than suppressing them. A scheduler and independently monitored alert delivery
+are not configured. Local completeness is not proof of off-site availability,
+successful decryption or verified recovery. If both a snapshot and its receipt
+disappear, this local inventory cannot detect the loss directly; compare it
+with a separately protected inventory and verified remote copies.
+
+For an independently controlled recovery machine, the separate command
+`node scripts/verify-remote-retention.js --inventory <file> --identity <private-file> --download-command <absolute-adapter-path> --max-inventory-age-seconds <seconds> --alert-command <absolute-alert-path>`
+checks every selected 7/4/3 point by downloading, comparing both recorded
+checksums, decrypting and restoring it to a new temporary SQLite file, and
+running SQLite integrity and foreign-key checks. It exits nonzero and calls
+the alert adapter with `sqlite_retention_check_failed` on failure. Invalid CLI
+arguments, killed processes and missed runs require separate monitoring. It
+deletes only its own temporary download and restore files, not backup objects;
+an interrupted job or cleanup error may leave sensitive scratch files, which
+require secure operator inspection. Its output includes object keys, checksums
+and an inventory hash: protect this evidence. The report proves only the
+selected objects could be restored at that time, not that data is current,
+application-compatible, immutable or continuously available. Decryption
+requires the identity to be outside the tool's temporary download directory.
+
+The private, independently protected inventory is JSON with `version: 1`,
+`generatedAt` in epoch milliseconds, and `records`: an array containing
+`snapshotStartedAt` (epoch milliseconds), `objectKey`, `encryptedChecksum`
+and `backupChecksum` for each recovery point. Object keys and checksums must
+be copied from independently authenticated records and reviewed by the owner;
+do not manufacture evidence from an unverified receipt. The file must be
+owned by the recovery user, mode 0600, without links, and at most 1 MiB;
+inventory creation, authenticity, completeness, custody and replication are
+not automated. `generatedAt` must be current, after all listed snapshots;
+the chosen maximum age must reflect an approved monitoring schedule. A missing
+or stale inventory, missing period, missing object, checksum mismatch or wrong
+identity fails rather than falling back to another point. This command uses
+the system clock and rejects a backward movement between its start and finish;
+it cannot detect every clock adjustment or prove clock accuracy. This command uses
+one identity for all selected points; key rotation requires a tested approach.
+Each run can make up to 14 download requests and decrypt up to 14 snapshots;
+include retrieval, scratch space and request charges in the cost forecast.
+It requires separately installed Node, age, this reviewed code, compatible
+native `better-sqlite3` and an approved download adapter on the recovery host.
+Neither it nor the local checker is scheduled or connected to an actual owner
+alert. Check the matching application version separately on an isolated copy.
+
+The older count-based pruning tool now rejects `--apply` for all sets,
+including backups without receipts. This safeguard is not immutable storage
+and does not prevent direct filesystem operations, remote deletion or
+provider lifecycle rules. No deletion is authorized by the retention check.
+
+Capacity was measured using the release image, an isolated container without
+network access, an application-created synthetic database, SQLite's online
+backup, `age` encryption and restoration to an isolated target. No real staging
+or customer database was accessed. The populated fixture added 1,000 synthetic
+users, 1,000 listings and 1,000 messages in one transaction. The database
+also contained the application's initial schema and seed data:
+
+| Synthetic measurement | Bytes |
+|---|---:|
+| Initial logical SQLite pages (51 pages of 4,096 bytes) | 208,896 |
+| Populated logical SQLite pages (281 pages) | 1,150,976 |
+| Index pages before / after synthetic inserts | 86,016 / 122,880 |
+| Populated main database file before checkpoint | 4,096 |
+| WAL before checkpoint / shared-memory sidecar | 1,236,032 / 32,768 |
+| Integrity-checked, self-contained backup | 1,150,976 |
+| Encrypted backup / measured encryption overhead | 1,151,448 / 472 |
+| Restored SQLite file | 1,150,976 |
+| Main database after checkpoint / WAL after truncation | 1,150,976 / 0 |
+
+The 942,080-byte logical increase reflects only this synthetic mix; it is not
+a daily, monthly or annual forecast. Actual current database size, maximum
+backup size, daily/monthly/annual growth, peak WAL, other account usage and
+long-term retention costs are **UNKNOWN**. Images are represented by URLs
+in the listings table, but other tables and text fields can grow differently.
+SQLite page usage, indexes, free pages, transaction patterns and encryption
+overhead all affect actual results. Monitor database, WAL, encrypted snapshot
+and disk usage before setting any hard limit; never reject or discard a backup
+just because an unvalidated forecast is exceeded.
+
+For capacity planning only, start investigation when an encrypted snapshot
+approaches **16 MiB**; this is an alert threshold, not a proven maximum or a
+deletion rule. With at most 14 distinct retained snapshots plus one in
+progress, that would mean approximately 240 MiB off-site. If all 15 plaintext
+and encrypted copies were also retained locally, they would consume roughly
+480 MiB. Adding illustrative allowances of 16 MiB for the database, 100 MiB
+for WAL and 48 MiB for temporary files gives about 644 MiB on a nominal
+1 GB disk (approximately 954 MiB). This is only a sizing scenario: failed
+uploads, retries, unexpected files, growth or larger WALs can exceed it.
+Restore scratch space and provider filesystem overhead must be assessed where
+the restore actually runs. The current scheduler does not enforce these bounds.
+With cleanup disabled and an illustrative 60 successful snapshots per month
+at the measured synthetic sizes, encrypted off-site files grow by about 69 MB
+per month (about 829 MB after 12 such months); the local plaintext and encrypted
+files together grow by about 138 MB per month. This excludes the database, WAL,
+receipts, retries, failed jobs, other files and growth. At this rate a 1 GB disk
+can become unsafe well before a year; real usage may differ substantially.
+
+Under [Cloudflare R2 Standard pricing](https://developers.cloudflare.com/r2/pricing/),
+the first 10 GB-month, 1 million Class A and 10 million Class B operations are
+account-wide monthly allowances. Beyond them the published rates are
+$0.015/GB-month, $4.50/million Class A and $0.36/million Class B, with billing
+unit rounding; direct R2 egress is free. If the allowances are available, the
+illustrative 240 MiB storage and a small number of requests would cost $0.
+If the Class A allowance is exhausted, even a small excess can incur a $4.50
+billing unit before other charges. The current approved external-backup ceiling
+is $2/month, including applicable R2 backup charges; no spending is authorized
+by this guide. Review account-wide usage, actual
+encrypted sizes, retention overhead, retries, taxes and applicable charges as
+part of financial monitoring; an estimate alone must not prevent necessary
+verification. Provider changes and spending still require separate owner
+authorization; alerts are not hard caps.
+For an initial manual review, flag account-wide usage at 8 GB-month, 800,000
+Class A operations or 8 million Class B operations, and flag forecast external
+backup charges at $1.50/month and review a $2/month forecast. These historical
+illustrative warnings are not configured or provider-enforced caps; the
+approved $2/month external-backup ceiling remains in force.
+Choose monitoring and escalation with the owner. Round according to the
+provider's current billing rules and include all account usage and taxes.
+The owner must obtain a current account-wide usage and billing estimate without
+sharing credentials: include daily peak GB-months, existing and forecast
+Class A/B requests, failed/retried operations, other workloads, applicable
+taxes and other metered services. Record the date, billing period, source,
+uncertainty and forecast through the end of the month. Escalate when evidence
+is missing or stale, when storage headroom is insufficient, or when the
+forecast changes materially; do not assume the shared free tier remains
+available. Provider-side limits and alerting have not been verified. This is
+a manual procedure, not implemented cost monitoring or a spending cap.
+
+For disk safety, start with a **proposed**, owner-approved warning when
+available space falls below 300 MiB (314,572,800 bytes), and a critical
+escalation below 200 MiB (209,715,200 bytes) on the proposed 1 GB disk.
+Check at least every 15 minutes using an independent supervisor. The supplied
+health check supports one threshold per invocation, not the two severity
+levels or supervision; use separately supervised checks or a monitor that
+distinguishes them. Its comparison is strictly less than the threshold.
+Raise the warning threshold if measured database and WAL growth, simultaneous
+plaintext and encrypted copies, restore scratch space, failed-job accumulation
+and response time need more headroom. These values are starting points, not
+verified safe capacity or hard limits. Alert on check failure, missed runs and
+notification failure; the 16 MiB snapshot warning alone is insufficient. Verify the
+filesystem for each backup destination separately if it differs from the
+database filesystem. If headroom is inadequate, stop and escalate before the
+disk fills; do not delete recovery points or assume a disk expansion is
+approved. No threshold, supervisor, capacity ceiling or runbook response has
+been configured on Render.
+
+Monthly restoration should run on the owner's separate recovery machine,
+with the private decryption identity held there rather than on the API host.
+After separate authorization, schedule a monthly retrieval and isolated
+restore there using the rehearsal command and a separately configured alert
+adapter. Supply the selected object's key, snapshot time and checksums from
+an independently protected inventory, not from an unverified mutable receipt.
+Check the result, record the restored point and verify that an independent
+monitor alerts on missed runs, timeout and failed alert delivery. Never copy
+the private identity to Render. The schedule, protected inventory, actual
+alert delivery, off-site retrieval and complete restore rehearsal remain
+unconfigured or unverified. Do not delete the last verified good backup, and
+do not enable cleanup until off-site integrity, independent recovery,
+concurrency and failure handling have been verified and approved. Review
+account-wide usage and cost monitoring separately; a budget estimate alone is
+not a reason to block necessary verification or Gate 11.
 
 - Before every release or schema change.
 - At least daily; every few hours once real users are creating data.
@@ -444,12 +755,10 @@ crash, `kill -9`, out-of-memory kill or host failure:
   version and rehearse encryption/decryption on synthetic data. Operator-machine
   provisioning is not performed or authorized by this document.
 - `node scripts/prune-sqlite-backups.js --dir <directory> --source-name <sanitized-db-filename> --keep <count>`
-  is a dry run. Add `--apply` only after review and a verified off-volume copy;
-  it deletes older matching script-generated backups, retaining at least two
-  newest, and validates retained copies first. It is not a daily/weekly/monthly
-  policy, does not verify remote retention, and does not protect against a
-  concurrent backup or pruning process; serialize operations in a private
-  directory. A deletion failure may leave partial pruning.
+  is a count-based dry run only. The legacy `--apply` option now fails
+  for all backups, because the command cannot prove independent recoverability.
+  Its output is not a 7/4/3 policy or permission to delete, and its dry run
+  does not verify remote retention or coordinate a concurrent backup.
 - A backup on the same volume does not protect against loss of that volume.
 - SQLite offers no high availability; recovery means restoring the latest
   backup, so data since that backup is lost.

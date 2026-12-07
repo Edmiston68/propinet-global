@@ -54,10 +54,11 @@ const checkReadiness = async database => {
     ]);
     clearTimeout(startupTimer);
     const response = await fetch(`http://127.0.0.1:${port}/api/ready`, {
+      redirect: 'error',
       signal: AbortSignal.timeout(5000)
     });
     const body = await response.json();
-    if (!response.ok || body.ok !== true || body.status !== 'ready') {
+    if (response.status !== 200 || body.ok !== true || body.status !== 'ready') {
       throw new Error('Rehearsal application did not report readiness.');
     }
     ready = true;
@@ -80,12 +81,13 @@ const checkReadiness = async database => {
 };
 
 const rehearse = async ({ snapshotStartedAt, maxSnapshotAgeSeconds, maxRestoreSeconds, downloadCommand, objectKey, verifyReadiness = false, ...options }) => {
-  if (!Number.isSafeInteger(snapshotStartedAt) || snapshotStartedAt <= 0 || snapshotStartedAt > Date.now()
+  const startedAt = Date.now();
+  if (!Number.isSafeInteger(snapshotStartedAt) || snapshotStartedAt <= 0 || snapshotStartedAt > startedAt
     || !Number.isFinite(maxSnapshotAgeSeconds) || maxSnapshotAgeSeconds <= 0
     || !Number.isFinite(maxRestoreSeconds) || maxRestoreSeconds <= 0) {
     throw new Error('Valid snapshot start time and positive snapshot-age and restore-time limits are required.');
   }
-  if (Date.now() - snapshotStartedAt > maxSnapshotAgeSeconds * 1000) {
+  if (startedAt - snapshotStartedAt > maxSnapshotAgeSeconds * 1000) {
     throw new Error('Snapshot age exceeds the requested limit; no restore attempted.');
   }
   if ((downloadCommand || objectKey) && (options.encrypted || !path.isAbsolute(downloadCommand || '')
@@ -104,7 +106,11 @@ const rehearse = async ({ snapshotStartedAt, maxSnapshotAgeSeconds, maxRestoreSe
     const restored = await restoreEncrypted(options);
     const ready = verifyReadiness ? await checkReadiness(restored.path) : false;
     const restoreSeconds = (performance.now() - started) / 1000;
-    const snapshotAgeSeconds = (Date.now() - snapshotStartedAt) / 1000;
+    const finishedAt = Date.now();
+    if (finishedAt < startedAt) {
+      throw new Error('Clock moved backwards during rehearsal; restored target was retained for inspection.');
+    }
+    const snapshotAgeSeconds = (finishedAt - snapshotStartedAt) / 1000;
     if (restoreSeconds > maxRestoreSeconds || snapshotAgeSeconds > maxSnapshotAgeSeconds) {
       throw new Error('Local restore or snapshot-age limit exceeded; restored target was retained for inspection.');
     }
@@ -121,15 +127,29 @@ const rehearse = async ({ snapshotStartedAt, maxSnapshotAgeSeconds, maxRestoreSe
   }
 };
 
+const rehearseWithAlert = async (options, alertCommand) => {
+  if (!path.isAbsolute(alertCommand || '')) throw new Error('An absolute recovery alert command is required.');
+  try {
+    return await rehearse(options);
+  } catch (error) {
+    try {
+      await runAdapter(alertCommand, ['sqlite_restore_rehearsal_failed']);
+    } catch (alertError) {
+      throw new AggregateError([error, alertError], `Restore rehearsal failed (${error.message}); recovery alert also failed (${alertError.message}).`);
+    }
+    throw error;
+  }
+};
+
 const main = async () => {
   const args = process.argv.slice(2);
   if (args.length === 1 && (args[0] === '--help' || args[0] === '-h')) {
-    console.log('Usage: node scripts/rehearse-encrypted-sqlite.js (--encrypted <file> | --download-command <absolute-path> --object-key <key>) --identity <file> --target <absent-isolated-file> --encrypted-sha256 <hash> --backup-sha256 <hash> --snapshot-start-ms <epoch-ms> --max-snapshot-age-seconds <seconds> --max-restore-seconds <seconds> [--check-readiness]');
+    console.log('Usage: node scripts/rehearse-encrypted-sqlite.js (--encrypted <file> | --download-command <absolute-path> --object-key <key>) --identity <file> --target <absent-isolated-file> --encrypted-sha256 <hash> --backup-sha256 <hash> --snapshot-start-ms <epoch-ms> --max-snapshot-age-seconds <seconds> --max-restore-seconds <seconds> [--check-readiness] [--alert-command <absolute-path>]');
     return;
   }
   const values = {};
   const allowed = ['--encrypted', '--download-command', '--object-key', '--identity', '--target', '--encrypted-sha256', '--backup-sha256',
-    '--snapshot-start-ms', '--max-snapshot-age-seconds', '--max-restore-seconds'];
+    '--snapshot-start-ms', '--max-snapshot-age-seconds', '--max-restore-seconds', '--alert-command'];
   for (let i = 0; i < args.length; i += 2) {
     if (args[i] === '--check-readiness' && !values['--check-readiness']) {
       values['--check-readiness'] = true;
@@ -141,14 +161,17 @@ const main = async () => {
     }
     values[args[i]] = args[i + 1];
   }
-  const result = await rehearse({
+  const options = {
     encrypted: values['--encrypted'], identity: values['--identity'], target: values['--target'],
     downloadCommand: values['--download-command'], objectKey: values['--object-key'],
     verifyReadiness: Boolean(values['--check-readiness']),
     encryptedChecksum: values['--encrypted-sha256'], backupChecksum: values['--backup-sha256'],
     snapshotStartedAt: Number(values['--snapshot-start-ms']),
     maxSnapshotAgeSeconds: Number(values['--max-snapshot-age-seconds']), maxRestoreSeconds: Number(values['--max-restore-seconds'])
-  });
+  };
+  const result = values['--alert-command']
+    ? await rehearseWithAlert(options, values['--alert-command'])
+    : await rehearse(options);
   console.log(JSON.stringify({ event: 'sqlite_local_rehearsal_passed', ...result }));
 };
 
@@ -158,4 +181,4 @@ if (require.main === module) {
     process.exitCode = 1;
   });
 }
-module.exports = { rehearse };
+module.exports = { rehearse, rehearseWithAlert };

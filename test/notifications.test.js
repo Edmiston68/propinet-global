@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
+const http = require('node:http');
 const { afterEach, test } = require('node:test');
 
 const deploymentMarkers = [
@@ -156,6 +157,35 @@ test('recovery alert uses the configured staging recipient and surfaces provider
   await assert.rejects(sendBackupAlert('sqlite_backup_failed', 'operator@example.test'), /delivery failed/);
 });
 
+test('notification providers reject redirects instead of reporting false delivery', async () => {
+  disableProviders();
+  configureEmail();
+  configureSms();
+  const { sendBackupAlert } = require('../scripts/backup-alert');
+  let redirectedRequests = 0;
+  const server = http.createServer((request, response) => {
+    if (request.url === '/redirect') {
+      response.writeHead(307, { Location: '/unexpected' });
+      response.end();
+    } else {
+      redirectedRequests += 1;
+      response.writeHead(200);
+      response.end();
+    }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  global.fetch = (_url, options) => originalFetch(`http://127.0.0.1:${server.address().port}/redirect`, options);
+  console.error = () => {};
+  try {
+    await assert.rejects(sendBackupAlert('sqlite_backup_failed', 'operator@example.test'), /delivery failed/);
+    const results = await notifications.sendEnquiryNotifications(enquiry);
+    assert.ok(results.every(result => result.status === 'failed'));
+    assert.equal(redirectedRequests, 0);
+  } finally {
+    await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  }
+});
+
 test('Twilio receives normalized E.164 SMS requests', async () => {
   disableProviders();
   configureSms();
@@ -279,6 +309,41 @@ test('production requires configured notification providers and a deliverable ad
     { cwd: root, env: baseEnvironment, encoding: 'utf8' }
   );
   assert.equal(configured.status, 0, configured.stderr);
+});
+
+test('staging email-only mode requires closed customer gates and never sends SMS', () => {
+  const env = {
+    PATH: process.env.PATH, NODE_ENV: 'production',
+    ADMIN_EMAIL: 'admin@propinet.test', RESEND_API_KEY: 'synthetic-key',
+    EMAIL_FROM: 'noreply@propinet.test', STAGING_EMAIL_ONLY: 'true',
+    AUTHENTICATION_ENABLED: 'false', MARKETPLACE_ENABLED: 'false',
+    ENQUIRIES_ENABLED: 'false', PAYMENTS_ENABLED: 'false'
+  };
+  const script = `
+    const notifications = require('./src/notifications');
+    global.fetch = async url => { if (url.includes('twilio')) throw new Error('SMS must not be sent'); return { ok: true }; };
+    notifications.sendEnquiryNotifications({ listing: { title: 'test', location: 'test', contact_phone: '+15005550006' },
+      ownerEmail: '', sender: {}, message: 'test' }).then(result => {
+      if (result.find(item => item.channel === 'sms').status !== 'disabled') process.exitCode = 1;
+    });
+  `;
+  const configuredTwilio = { TWILIO_ACCOUNT_SID: 'test-sid', TWILIO_AUTH_TOKEN: 'test-token', TWILIO_FROM_NUMBER: '+15005550006' };
+  for (const extra of [{}, configuredTwilio]) {
+    const result = spawnSync(process.execPath, ['-e', script], { cwd: process.cwd(), env: { ...env, ...extra }, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+  }
+  for (const name of ['AUTHENTICATION_ENABLED', 'MARKETPLACE_ENABLED', 'ENQUIRIES_ENABLED', 'PAYMENTS_ENABLED']) {
+    const result = spawnSync(process.execPath, ['-e', "require('./src/notifications')"], {
+      cwd: process.cwd(), env: { ...env, [name]: 'true' }, encoding: 'utf8'
+    });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /features explicitly disabled/);
+  }
+  const missingEmail = spawnSync(process.execPath, ['-e', "require('./src/notifications')"], {
+    cwd: process.cwd(), env: { ...env, RESEND_API_KEY: '' }, encoding: 'utf8'
+  });
+  assert.notEqual(missingEmail.status, 0);
+  assert.match(missingEmail.stderr, /RESEND_API_KEY and EMAIL_FROM/);
 });
 
 test('deployment markers enforce production notification requirements', () => {

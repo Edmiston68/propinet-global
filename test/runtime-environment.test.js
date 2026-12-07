@@ -58,6 +58,7 @@ test('staging blueprint preserves the single-instance and deployment authorizati
     /^      sizeGB: 1$/m
   ]) assert.match(blueprint, setting);
   assert.match(blueprint, /Gate 11 is closed/);
+  assert.match(blueprint, /- key: REQUIRED_SQLITE_MOUNT_PATH\n\s+value: \/app\/data/);
   for (const key of ['AUTHENTICATION_ENABLED', 'MARKETPLACE_ENABLED', 'ENQUIRIES_ENABLED', 'PAYMENTS_ENABLED', 'PAYMENTS_COMPLIANCE_APPROVED', 'PAYMENTS_VERIFICATION_TESTED', 'INVESTMENT_FEES_COMPLIANCE_APPROVED']) {
     assert.match(blueprint, new RegExp(`- key: ${key}\\n\\s+value: "false"`));
   }

@@ -37,6 +37,7 @@ const databaseEnvironment = productionEnvironment
 if (productionEnvironment || process.env.DATABASE_BACKEND) {
   createAsyncDatabase.resolveDatabaseConfig(databaseEnvironment);
 }
+require('./src/sqlite-mount-check').validateSqliteMount(process.env);
 const db = require('./src/db');
 const businessRouter = require('./src/business');
 const monetizationRouter = require('./src/monetization');
@@ -793,6 +794,14 @@ const stagingBackupConfiguration = () => {
   const fs = require('node:fs');
   const dataDirectory = fs.realpathSync(path.dirname(process.env.DATABASE_PATH));
   const backupDirectory = path.join(dataDirectory, 'backups');
+  if (alertCommand === path.join(__dirname, 'scripts', 'backup-alert.js')
+    && process.env.BACKUP_ALERT_STATE_DIR !== backupDirectory) {
+    throw new Error('BACKUP_ALERT_STATE_DIR must match the private staging backup directory.');
+  }
+  if (process.env.BACKUP_DIR && (!path.isAbsolute(process.env.BACKUP_DIR)
+    || path.resolve(process.env.BACKUP_DIR) !== backupDirectory)) {
+    throw new Error('BACKUP_DIR must match the staging SQLite backup directory.');
+  }
   const exportDirectory = path.join(dataDirectory, 'encrypted-backups');
   for (const directory of [backupDirectory, exportDirectory]) {
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });

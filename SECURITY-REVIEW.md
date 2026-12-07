@@ -1,5 +1,40 @@
 # PROPINET GLOBAL Security Review
 
+## Release-candidate re-verification (5 December 2026)
+
+The specified `release/staging-2026-12-01` worktree at HEAD
+`28c32c967a0d1ff62012c65188aef26db5c4bca0` was rechecked without modifying
+the main worktree, committing, pushing, deploying, or accessing an external
+provider account.
+
+- The full Node 24 suite with isolated loopback PostgreSQL 17 reported 351
+  passed, 0 failed and 7 skipped. The seven skips were `age`-dependent cases;
+  all seven passed separately inside the freshly built release image with
+  `REQUIRE_AGE_TESTS=true`. This executes all 358 distinct current tests with no
+  failures across the two local verification runs.
+- The Netlify frontend build passed with a synthetic API origin. `npm audit`
+  reported 0 vulnerabilities.
+- The Docker image built successfully with the legacy builder after the
+  shared local BuildKit snapshot store failed twice before executing the
+  Dockerfile. The image runs as `node`, includes `age`, `age-keygen`, SQLite and
+  R2 recovery dependencies, and contains no database or environment file.
+- A production-mode container smoke test returned ready status, reported all
+  authentication, marketplace and enquiry features disabled, reported payment
+  and investment-fee controls disabled, and returned `503` from an unsigned
+  payment webhook.
+- `git diff --check` and the index scan passed.
+- The pending manual staging workflow test exposed an escaped-quote assertion
+  defect, now corrected. The workflow verifier now actively checks the public
+  payment catalog and an unsigned webhook; pre-trigger Blueprint validation
+  requires one-instance SQLite and all customer-facing, payment and investment
+  fee controls to remain false. Six focused staging-control tests pass.
+
+This is local release-candidate evidence only. Exact-SHA GitHub CI for the
+uncommitted worktree, protected-environment reviewer configuration, Render
+hook/origin values, real off-volume access, deployed TLS, monitoring, recovery
+access and RPO/RTO achievement remain external blockers. Customer traffic and
+payments remain disabled.
+
 ## Release candidate verification (4 December 2026)
 
 The local candidate passed 352 tests on each of Node 22 and 24, with no

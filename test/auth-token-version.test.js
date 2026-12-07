@@ -5,6 +5,7 @@ const Database = require('better-sqlite3');
 const { Client } = require('pg');
 const { test } = require('node:test');
 const createLocalPostgresDatabase = require('../src/postgres-local-db');
+const { cleanupPostgres } = require('./postgres-test-helpers');
 const {
   migrateSqliteAuthTokenVersion,
   migratePostgresAuthTokenVersion
@@ -289,14 +290,7 @@ test('PostgreSQL new and existing user schemas support repeated token-version mi
   const client = new Client({ connectionString: postgresUrl });
   const databases = [];
   let connected = false;
-  t.after(async () => {
-    for (const database of databases) database.close();
-    if (connected) {
-      await client.query(`DROP SCHEMA IF EXISTS "${existingSchema}" CASCADE`);
-      await client.query(`DROP SCHEMA IF EXISTS "${newSchema}" CASCADE`);
-      await client.end();
-    }
-  });
+  t.after(() => cleanupPostgres({ client, connected, schemas: [existingSchema, newSchema], databases }));
 
   const baseColumns = `
     id INTEGER PRIMARY KEY AUTOINCREMENT,

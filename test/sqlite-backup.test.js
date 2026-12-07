@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const { execFileSync, spawnSync, spawn } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
+const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
@@ -13,11 +14,15 @@ const { pruneBackups } = require('../scripts/prune-sqlite-backups');
 const { checkBackup } = require('../scripts/check-sqlite-backup');
 const { runBackup } = require('../scripts/run-sqlite-backup');
 const { restoreEncrypted } = require('../scripts/restore-encrypted-sqlite');
-const { rehearse } = require('../scripts/rehearse-encrypted-sqlite');
+const { rehearse, rehearseWithAlert } = require('../scripts/rehearse-encrypted-sqlite');
 const { transferEncrypted } = require('../scripts/transfer-encrypted-backup');
-const { runCycle, startScheduler } = require('../scripts/schedule-sqlite-backup');
+const { writeReceipt, selectRecoveryPoints, planRetention } = require('../scripts/backup-retention');
+const { checkRetention } = require('../scripts/check-backup-retention');
+const { verifyRemoteRetention } = require('../scripts/verify-remote-retention');
+const { assertBackupCapacity, runCycle, startScheduler, alertOnBackupSize } = require('../scripts/schedule-sqlite-backup');
 const { recordStatus, checkStatus } = require('../scripts/sqlite-backup-status');
 const { checkRecoveryHealth } = require('../scripts/check-recovery-health');
+const { checkBackupFreshness } = require('../scripts/check-backup-freshness');
 const maintenance = require('../scripts/sqlite-maintenance');
 const acquireSqliteInstanceLock = require('../src/sqlite-instance-lock');
 
@@ -50,6 +55,112 @@ const countRows = (filePath, table) => {
   }
 };
 
+test('backup capacity guard requires working room for database and encrypted copies', t => {
+  const { directory, database, sourcePath } = makeFixture(t);
+  t.after(() => database.close());
+  assert.doesNotThrow(() => assertBackupCapacity(sourcePath, 1));
+  assert.throws(() => assertBackupCapacity(sourcePath, Number.MAX_SAFE_INTEGER), /positive integer|Insufficient disk|safe integer/);
+  assert.throws(() => assertBackupCapacity(path.join(directory, 'missing.db'), 1), /ENOENT/);
+});
+
+test('calendar retention selects latest UTC daily, Monday-weekly and monthly points without deleting', () => {
+  const now = Date.parse('2026-05-20T23:59:59Z');
+  const records = Array.from({ length: 100 }, (_, index) => {
+    const snapshotStartedAt = Date.parse('2026-05-20T12:00:00Z') - index * 86400000;
+    return { snapshotStartedAt, objectKey: new Date(snapshotStartedAt).toISOString().slice(0, 10) };
+  });
+  const plan = selectRecoveryPoints(records, now);
+  assert.deepEqual(plan.available, { daily: 7, weekly: 4, monthly: 3 });
+  assert.deepEqual(plan.retained.map(record => record.objectKey), [
+    '2026-05-20', '2026-05-19', '2026-05-18', '2026-05-17',
+    '2026-05-16', '2026-05-15', '2026-05-14', '2026-05-10',
+    '2026-05-03', '2026-04-30', '2026-03-31'
+  ]);
+  assert.equal(plan.candidates.length, 89);
+  const old = [{ snapshotStartedAt: Date.parse('2025-01-01T00:00:00Z'), objectKey: 'old' }];
+  const sparse = selectRecoveryPoints(old, now);
+  assert.deepEqual(sparse.available, { daily: 0, weekly: 0, monthly: 0 });
+  assert.deepEqual(sparse.retained, old);
+  const boundary = [
+    { snapshotStartedAt: Date.parse('2026-01-05T00:00:00Z'), objectKey: 'monday' },
+    { snapshotStartedAt: Date.parse('2026-01-04T23:59:59Z'), objectKey: 'sunday' },
+    { snapshotStartedAt: Date.parse('2025-12-31T23:59:59Z'), objectKey: 'december' },
+    { snapshotStartedAt: Date.parse('2025-11-30T23:59:59Z'), objectKey: 'november' }
+  ];
+  assert.deepEqual(selectRecoveryPoints(boundary, Date.parse('2026-01-05T00:00:01Z')).available,
+    { daily: 3, weekly: 2, monthly: 3 });
+});
+
+test('restore rehearsal reports both recovery and notification failures', async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'propinet-alert-test-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const alert = path.join(directory, 'alert');
+  const events = path.join(directory, 'events');
+  fs.writeFileSync(alert, `#!/usr/bin/env node\nrequire('node:fs').appendFileSync(${JSON.stringify(events)}, process.argv[2] + '\\n');\n`, { mode: 0o700 });
+  await assert.rejects(rehearseWithAlert({}, alert), /snapshot start time/);
+  assert.equal(fs.readFileSync(events, 'utf8'), 'sqlite_restore_rehearsal_failed\n');
+  fs.writeFileSync(alert, '#!/usr/bin/env node\nprocess.exit(1);\n', { mode: 0o700 });
+  await assert.rejects(rehearseWithAlert({}, alert), /recovery alert also failed/);
+});
+
+test('retention monitoring alerts for missing periods, corrupt data and alert delivery failure', async t => {
+  const { directory, database, sourcePath, destDir } = makeFixture(t);
+  t.after(() => database.close());
+  const template = await createBackup({ source: sourcePath, destDir });
+  const exportDir = path.join(directory, 'exports');
+  fs.mkdirSync(exportDir);
+  const alert = path.join(directory, 'retention-alert');
+  const events = path.join(directory, 'retention-events');
+  fs.writeFileSync(alert, `#!/usr/bin/env node\nrequire('node:fs').appendFileSync(${JSON.stringify(events)}, process.argv[2] + '\\n');\n`, { mode: 0o700 });
+  const now = Date.parse('2026-05-20T23:59:59Z');
+  const days = ['2026-05-20', '2026-05-19', '2026-05-18', '2026-05-17', '2026-05-16',
+    '2026-05-15', '2026-05-14', '2026-05-10', '2026-05-03', '2026-04-30', '2026-03-31'];
+  for (const [index, day] of days.entries()) {
+    const backup = index === 0 ? template : { path: path.join(destDir, `snapshot-${index}.sqlite`), checksum: template.checksum };
+    if (index) fs.copyFileSync(template.path, backup.path);
+    const encryptedPath = path.join(exportDir, `${path.basename(backup.path)}.age`);
+    fs.writeFileSync(encryptedPath, `age-encryption.org/v1\nsynthetic-${index}`);
+    writeReceipt({ backup, encrypted: { path: encryptedPath, checksum: sha256(encryptedPath) },
+      transfer: { key: `propinet-${index.toString(16).padStart(32, '0')}.age` },
+      snapshotStartedAt: Date.parse(`${day}T12:00:00Z`) });
+  }
+  const options = { backupDirectory: destDir, encryptedDirectory: exportDir, alertCommand: alert, now };
+  const plan = await planRetention(options);
+  assert.deepEqual(plan.available, { daily: 7, weekly: 4, monthly: 3 });
+  assert.equal(plan.deletionEnabled, false);
+  assert.equal(plan.recoveryVerified, false);
+  assert.ok(plan.verifiedLocalBytes > 0);
+  await assert.rejects(checkRetention(options), /remote availability and recoverability are unverified/);
+  assert.match(fs.readFileSync(events, 'utf8'), /sqlite_retention_recovery_unverified/);
+  const oldest = path.join(destDir, 'snapshot-10.sqlite');
+  fs.unlinkSync(`${oldest}.receipt.json`);
+  await assert.rejects(checkRetention(options), /monthly 2\/3/);
+  assert.match(fs.readFileSync(events, 'utf8'), /sqlite_retention_incomplete/);
+  fs.writeFileSync(`${oldest}.receipt.json`, '{');
+  await assert.rejects(checkRetention(options), /JSON/);
+  assert.match(fs.readFileSync(events, 'utf8'), /sqlite_retention_check_failed/);
+  fs.writeFileSync(alert, '#!/usr/bin/env node\nprocess.exit(1);\n', { mode: 0o700 });
+  await assert.rejects(checkRetention(options), /alert failed/i);
+  assert.equal(fs.existsSync(oldest), true);
+});
+
+test('encrypted size warning alerts at the threshold and reports missing or failed alerts', async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'propinet-size-alert-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const alert = path.join(directory, 'alert');
+  const events = path.join(directory, 'events');
+  fs.writeFileSync(alert, `#!/usr/bin/env node\nrequire('node:fs').appendFileSync(${JSON.stringify(events)}, process.argv[2] + '\\n');\n`, { mode: 0o700 });
+  const result = bytes => ({ encrypted: { bytes } });
+  assert.equal(await alertOnBackupSize(result(16 * 1024 * 1024 - 1), alert), true);
+  assert.equal(fs.existsSync(events), false);
+  assert.equal(await alertOnBackupSize(result(16 * 1024 * 1024), alert), true);
+  assert.equal(fs.readFileSync(events, 'utf8'), 'sqlite_backup_size_high\n');
+  assert.equal(await alertOnBackupSize(result(16 * 1024 * 1024), undefined), false);
+  fs.writeFileSync(alert, '#!/usr/bin/env node\nprocess.exit(1);\n', { mode: 0o700 });
+  assert.equal(await alertOnBackupSize(result(16 * 1024 * 1024), alert), false);
+  await assert.rejects(alertOnBackupSize({ encrypted: {} }, alert), /valid encrypted size/);
+});
+
 test('generated backups, sidecars and partial copies are ignored in default and custom destinations', () => {
   const repository = path.join(__dirname, '..');
   const files = [
@@ -60,6 +171,7 @@ test('generated backups, sidecars and partial copies are ignored in default and 
     'data/backups/propinet.db.backup-20260101-1-abcdef.sqlite',
     ...['data/backups', 'custom/backup'].flatMap(directory => [
       `${directory}/propinet.db.backup-20260101T123456789Z-42-abcdef.sqlite`,
+      `${directory}/propinet.db.backup-20260101T123456789Z-42-abcdef.sqlite.receipt.json`,
       ...['-wal', '-shm', '-journal'].map(suffix => `${directory}/propinet.db.backup-20260101T123456789Z-42-abcdef.sqlite${suffix}`),
       ...['', '-wal', '-shm', '-journal'].flatMap(suffix => [
         `${directory}/.propinet-sqlite-backup-20260101T123456789Z-42-abcdef.partial${suffix}`,
@@ -347,6 +459,26 @@ test('restore blocks application startup while publishing an absent target', asy
   assert.equal(sha256(target), backup.checksum);
 });
 
+test('restore reports disk-full failure without publishing or damaging the backup', async t => {
+  const { directory, database, sourcePath, destDir } = makeFixture(t);
+  t.after(() => database.close());
+  const backup = await createBackup({ source: sourcePath, destDir });
+  const target = path.join(directory, 'restored.db');
+  const originalCopy = fs.copyFileSync;
+  fs.copyFileSync = (source, partial) => {
+    fs.writeFileSync(partial, 'incomplete');
+    throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+  };
+  try {
+    await assert.rejects(restoreBackup({ backup: backup.path, target, checksum: backup.checksum }), /ENOSPC/);
+  } finally {
+    fs.copyFileSync = originalCopy;
+  }
+  assert.equal(fs.existsSync(target), false);
+  assert.equal(sha256(backup.path), backup.checksum);
+  assert.equal(fs.readdirSync(directory).some(name => name.startsWith('.propinet-sqlite-restore-')), false);
+});
+
 test('restore rejects invalid backups and leaves an existing database untouched', async t => {
   const { directory, database, sourcePath, destDir } = makeFixture(t);
   t.after(() => database.close());
@@ -496,6 +628,96 @@ test('age export decrypts back to the verified SQLite backup', { skip: !ageAvail
   assert.equal(countRows(decrypted, 'owners'), 2);
 });
 
+test('independent retention verification restores every selected encrypted point and fails closed', { skip: !ageAvailable }, async t => {
+  const { directory, database, sourcePath, destDir } = makeFixture(t);
+  t.after(() => database.close());
+  const backup = await createBackup({ source: sourcePath, destDir });
+  const custody = path.join(directory, 'custody');
+  const remote = path.join(directory, 'remote');
+  fs.mkdirSync(custody);
+  fs.mkdirSync(remote);
+  const identity = path.join(custody, 'identity');
+  execFileSync('age-keygen', ['-o', identity], { stdio: 'ignore' });
+  const recipient = execFileSync('age-keygen', ['-y', identity], { encoding: 'utf8' }).trim();
+  const encrypted = path.join(directory, 'backup.age');
+  const exported = await exportBackup({ backup: backup.path, destination: encrypted, recipient });
+  database.exec("INSERT INTO owners (name) VALUES ('dummy-later-snapshot')");
+  const secondBackup = await createBackup({ source: sourcePath, destDir });
+  const secondEncrypted = path.join(directory, 'second-backup.age');
+  const secondExported = await exportBackup({ backup: secondBackup.path, destination: secondEncrypted, recipient });
+  assert.notEqual(secondBackup.checksum, backup.checksum);
+  const now = Date.now();
+  const records = Array.from({ length: 100 }, (_, index) => ({
+    snapshotStartedAt: now - index * 86400000,
+    objectKey: `propinet-${index.toString(16).padStart(32, '0')}.age`,
+    backupChecksum: index === 1 ? secondBackup.checksum : backup.checksum,
+    encryptedChecksum: index === 1 ? secondExported.checksum : exported.checksum
+  }));
+  for (const [index, record] of records.entries()) {
+    fs.copyFileSync(index === 1 ? secondEncrypted : encrypted, path.join(remote, record.objectKey));
+  }
+  const adapter = path.join(directory, 'download');
+  fs.writeFileSync(adapter, `#!/usr/bin/env node\nconst fs=require('node:fs');const path=require('node:path');if(process.argv[2]!=='download')process.exit(1);fs.copyFileSync(path.join(${JSON.stringify(remote)},process.argv[3]),process.argv[4],fs.constants.COPYFILE_EXCL);\n`, { mode: 0o700 });
+  const inventory = path.join(custody, 'inventory.json');
+  const writeInventory = value => fs.writeFileSync(inventory, JSON.stringify(value), { mode: 0o600 });
+  const data = { version: 1, generatedAt: now, records };
+  writeInventory(data);
+  const options = { inventory, identity, downloadCommand: adapter, maxInventoryAgeSeconds: 300 };
+  const result = await verifyRemoteRetention(options);
+  assert.deepEqual(result.available, { daily: 7, weekly: 4, monthly: 3 });
+  assert.equal(result.restoredCount, selectRecoveryPoints(records, now).retained.length);
+  assert.equal(result.verifiedPoints.length, result.restoredCount);
+  assert.ok(result.verifiedPoints.some(point => point.objectKey === records[1].objectKey
+    && point.backupChecksum === secondBackup.checksum));
+  assert.equal(result.inventorySha256, sha256(inventory));
+  assert.equal(result.deletionEnabled, false);
+  const alert = path.join(directory, 'verification-alert');
+  const alertLog = path.join(directory, 'verification-alert-log');
+  fs.writeFileSync(alert, `#!/usr/bin/env node\nrequire('node:fs').appendFileSync(${JSON.stringify(alertLog)}, process.argv[2] + '\\n');\n`, { mode: 0o700 });
+  const cli = [path.join(__dirname, '..', 'scripts', 'verify-remote-retention.js'),
+    '--inventory', inventory, '--identity', identity, '--download-command', adapter,
+    '--max-inventory-age-seconds', '300', '--alert-command', alert];
+  const commandResult = spawnSync(process.execPath, cli, { encoding: 'utf8' });
+  assert.ifError(commandResult.error);
+  assert.equal(commandResult.status, 0, commandResult.stderr);
+  assert.equal(JSON.parse(commandResult.stdout).restoredCount, result.restoredCount);
+  writeInventory({ ...data, records: records.map((record, index) =>
+    index === 1 ? { ...record, backupChecksum: backup.checksum } : record) });
+  await assert.rejects(verifyRemoteRetention(options), /SHA-256 does not match/);
+  writeInventory(data);
+  const selected = selectRecoveryPoints(records, now).retained[0];
+  const remoteFile = path.join(remote, selected.objectKey);
+  fs.appendFileSync(remoteFile, 'corruption');
+  await assert.rejects(verifyRemoteRetention(options), /SHA-256 does not match/);
+  const failedResult = spawnSync(process.execPath, cli, { encoding: 'utf8' });
+  assert.notEqual(failedResult.status, 0);
+  assert.match(failedResult.stderr, /sqlite_retention_check_failed/);
+  assert.equal(fs.readFileSync(alertLog, 'utf8'), 'sqlite_retention_check_failed\n');
+  fs.copyFileSync(encrypted, remoteFile);
+  fs.renameSync(remoteFile, `${remoteFile}.unavailable`);
+  await assert.rejects(verifyRemoteRetention(options), /adapter failed/);
+  fs.renameSync(`${remoteFile}.unavailable`, remoteFile);
+  const wrongIdentity = path.join(custody, 'wrong');
+  execFileSync('age-keygen', ['-o', wrongIdentity], { stdio: 'ignore' });
+  await assert.rejects(verifyRemoteRetention({ ...options, identity: wrongIdentity }), /Decryption failed/);
+  writeInventory({ ...data, generatedAt: now - 301000 });
+  await assert.rejects(verifyRemoteRetention(options), /stale/);
+  writeInventory({ ...data, records: records.slice(0, 3) });
+  await assert.rejects(verifyRemoteRetention(options), /Retention incomplete/);
+  writeInventory({ ...data, records: [...records, records[0]] });
+  await assert.rejects(verifyRemoteRetention(options), /duplicate/);
+  writeInventory(data);
+  const originalNow = Date.now;
+  let timeChecks = 0;
+  try {
+    Date.now = () => now + (timeChecks++ === 0 ? 2000 : 1000);
+    await assert.rejects(verifyRemoteRetention(options), /Clock moved backwards/);
+  } finally {
+    Date.now = originalNow;
+  }
+  assert.equal(fs.readdirSync(remote).length, records.length);
+});
+
 test('retention is opt-in and protects unrelated files and retained backups', async t => {
   const { database, sourcePath, destDir } = makeFixture(t);
   t.after(() => database.close());
@@ -507,49 +729,33 @@ test('retention is opt-in and protects unrelated files and retained backups', as
   assert.equal(plan.candidates.length, 1);
   assert.equal(fs.existsSync(path.join(destDir, plan.candidates[0])), true);
   assert.throws(() => pruneBackups({ ...options, keep: 1 }), /at least 2/);
-  pruneBackups({ ...options, apply: true });
-  assert.equal(fs.existsSync(path.join(destDir, plan.candidates[0])), false);
+  assert.throws(() => pruneBackups({ ...options, apply: true }), /deletion is disabled/);
+  assert.equal(fs.existsSync(path.join(destDir, plan.candidates[0])), true);
   assert.equal(fs.readFileSync(unrelated, 'utf8'), 'keep');
-  assert.equal(fs.readdirSync(destDir).length, 3);
+  assert.equal(fs.readdirSync(destDir).length, 4);
   assert.equal(fs.existsSync(sourcePath), true);
 });
 
-test('retention refuses to prune if a retained backup is invalid or has sidecars', async t => {
+test('count-based deletion is disabled for backups with or without receipts, including via CLI', async t => {
   const { database, sourcePath, destDir } = makeFixture(t);
   t.after(() => database.close());
   for (let i = 0; i < 3; i += 1) await createBackup({ source: sourcePath, destDir });
   const options = { directory: destDir, sourceName: path.basename(sourcePath), keep: 2 };
   const plan = pruneBackups(options);
-  const retained = path.join(destDir, plan.retained[0]);
-  fs.writeFileSync(`${retained}-wal`, 'preserve');
-  assert.throws(() => pruneBackups({ ...options, apply: true }), /sidecars/);
-  assert.equal(fs.existsSync(path.join(destDir, plan.candidates[0])), true);
-  fs.unlinkSync(`${retained}-wal`);
-  const candidate = path.join(destDir, plan.candidates[0]);
-  fs.writeFileSync(`${candidate}-wal`, 'preserve');
-  assert.throws(() => pruneBackups({ ...options, apply: true }), /sidecars/);
-  assert.equal(fs.existsSync(candidate), true);
-  fs.unlinkSync(`${candidate}-wal`);
-  fs.writeFileSync(retained, 'corrupt');
-  assert.throws(() => pruneBackups({ ...options, apply: true }));
-  assert.equal(fs.existsSync(path.join(destDir, plan.candidates[0])), true);
-});
-
-test('retention fails closed while a backup job holds the directory lock', async t => {
-  const { database, sourcePath, destDir } = makeFixture(t);
-  t.after(() => database.close());
-  for (let i = 0; i < 3; i += 1) await createBackup({ source: sourcePath, destDir });
-  const options = { directory: destDir, sourceName: path.basename(sourcePath), keep: 2 };
-  const plan = pruneBackups(options);
-  const lock = path.join(destDir, '.propinet-backup-job.lock');
-  fs.writeFileSync(lock, 'running job');
-  assert.throws(() => pruneBackups({ ...options, apply: true }), /lock exists/);
-  assert.equal(fs.existsSync(path.join(destDir, plan.candidates[0])), true);
-  assert.equal(fs.readFileSync(lock, 'utf8'), 'running job');
-  fs.unlinkSync(lock);
-  pruneBackups({ ...options, apply: true });
-  assert.equal(fs.existsSync(lock), false);
-  assert.equal(fs.existsSync(path.join(destDir, plan.candidates[0])), false);
+  for (const name of [plan.candidates[0], plan.retained[0]]) {
+    const receipt = path.join(destDir, `${name}.receipt.json`);
+    fs.writeFileSync(receipt, '{}');
+    assert.throws(() => pruneBackups({ ...options, apply: true }), /deletion is disabled/);
+    assert.equal(fs.existsSync(path.join(destDir, plan.candidates[0])), true);
+    fs.unlinkSync(receipt);
+  }
+  const result = spawnSync(process.execPath, [
+    path.join(__dirname, '..', 'scripts', 'prune-sqlite-backups.js'),
+    '--dir', destDir, '--source-name', path.basename(sourcePath), '--keep', '2', '--apply'
+  ], { encoding: 'utf8' });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /deletion is disabled/);
+  assert.equal(fs.readdirSync(destDir).filter(name => name.endsWith('.sqlite')).length, 3);
 });
 
 test('backup monitoring reports stale and corrupt backups', async t => {
@@ -567,7 +773,7 @@ test('backup monitoring reports stale and corrupt backups', async t => {
   await assert.rejects(checkBackup({ file: backup.path, maxAgeHours: 1 }));
 });
 
-test('empty files are rejected for monitoring, export and retention', async t => {
+test('empty files are rejected for monitoring and export, and retention cannot delete', async t => {
   const { database, sourcePath, destDir } = makeFixture(t);
   t.after(() => database.close());
   for (let i = 0; i < 3; i += 1) await createBackup({ source: sourcePath, destDir });
@@ -577,7 +783,7 @@ test('empty files are rejected for monitoring, export and retention', async t =>
   fs.writeFileSync(empty, '');
   await assert.rejects(checkBackup({ file: empty, maxAgeHours: 1 }), /not a valid SQLite/);
   await assert.rejects(exportBackup({ backup: empty, destination: `${empty}.age`, recipient: 'age1test' }), /not a valid SQLite/);
-  assert.throws(() => pruneBackups({ ...options, apply: true }), /not a valid SQLite/);
+  assert.throws(() => pruneBackups({ ...options, apply: true }), /deletion is disabled/);
   assert.equal(fs.existsSync(path.join(destDir, plan.candidates[0])), true);
 });
 
@@ -705,6 +911,23 @@ test('scheduled encrypted backup can be decrypted and restored with its recorded
   const slowTarget = path.join(directory, 'slow.db');
   await assert.rejects(rehearse({ ...rehearsal, target: slowTarget, maxRestoreSeconds: 0.000000001 }), /limit exceeded/);
   assert.equal(countRows(slowTarget, 'items'), 2);
+  const clockTarget = path.join(directory, 'clock-backward.db');
+  const originalNow = Date.now;
+  const startedAt = originalNow();
+  let firstCall = true;
+  Date.now = () => {
+    if (firstCall) {
+      firstCall = false;
+      return startedAt;
+    }
+    return startedAt - 1000;
+  };
+  try {
+    await assert.rejects(rehearse({ ...rehearsal, target: clockTarget }), /Clock moved backwards/);
+  } finally {
+    Date.now = originalNow;
+  }
+  assert.equal(countRows(clockTarget, 'items'), 2);
   assert.equal(fs.readdirSync(directory).some(name => name.startsWith('.propinet-sqlite-decrypt-')), false);
 });
 
@@ -743,6 +966,31 @@ else if (action === 'download') {
   });
   const result = await runBackup({ source: sourcePath, destDir, exportDir, recipient, transferCommand: adapter });
   assert.equal(sha256(path.join(remote, result.transfer.key)), result.encrypted.checksum);
+  assert.equal(fs.statSync(result.receipt).mode & 0o077, 0);
+  const retentionOptions = { backupDirectory: destDir, encryptedDirectory: exportDir };
+  const plan = await planRetention(retentionOptions);
+  assert.equal(plan.deletionEnabled, false);
+  assert.equal(plan.retained.length, 1);
+  assert.equal(plan.retained[0].objectKey, result.transfer.key);
+  assert.deepEqual(plan.available, { daily: 1, weekly: 1, monthly: 1 });
+  const originalReceipt = fs.readFileSync(result.receipt);
+  fs.writeFileSync(result.receipt, '{');
+  await assert.rejects(planRetention(retentionOptions), /JSON/);
+  fs.writeFileSync(result.receipt, originalReceipt);
+  fs.appendFileSync(result.backup.path, 'corruption');
+  await assert.rejects(planRetention(retentionOptions), /checksum/);
+  fs.truncateSync(result.backup.path, result.backup.bytes);
+  fs.appendFileSync(result.encrypted.path, 'corruption');
+  await assert.rejects(planRetention(retentionOptions), /checksum/);
+  fs.truncateSync(result.encrypted.path, result.encrypted.bytes);
+  const partial = path.join(destDir, '.propinet-sqlite-backup-interrupted.partial');
+  fs.writeFileSync(partial, '');
+  await assert.rejects(planRetention(retentionOptions), /Interrupted/);
+  fs.unlinkSync(partial);
+  const lock = path.join(destDir, '.propinet-backup-job.lock');
+  fs.writeFileSync(lock, '');
+  await assert.rejects(planRetention(retentionOptions), /lock exists/);
+  fs.unlinkSync(lock);
   const rehearsal = {
     downloadCommand: adapter, objectKey: result.transfer.key, identity,
     target: path.join(directory, 'remote-restored.db'), encryptedChecksum: result.encrypted.checksum,
@@ -754,6 +1002,34 @@ else if (action === 'download') {
   assert.equal(recovered.readinessVerified, true);
   assert.equal(sha256(recovered.path), result.backup.checksum);
   assert.equal(countRows(recovered.path, 'owners'), 2);
+  const originalFetch = global.fetch;
+  global.fetch = async (...args) => {
+    const response = await originalFetch(...args);
+    assert.equal(response.status, 200);
+    return new Response(await response.text(), { status: 201 });
+  };
+  try {
+    await assert.rejects(rehearse({ ...rehearsal, target: path.join(directory, 'wrong-status.db') }), /did not report readiness/);
+  } finally {
+    global.fetch = originalFetch;
+  }
+  let redirectTarget;
+  const redirectServer = http.createServer((_request, response) => {
+    response.writeHead(302, { Location: redirectTarget });
+    response.end();
+  });
+  await new Promise(resolve => redirectServer.listen(0, '127.0.0.1', resolve));
+  global.fetch = (url, options) => {
+    redirectTarget = url;
+    return originalFetch(`http://127.0.0.1:${redirectServer.address().port}/`, options);
+  };
+  try {
+    await assert.rejects(rehearse({ ...rehearsal, target: path.join(directory, 'redirect.db') }), /fetch failed/);
+  } finally {
+    global.fetch = originalFetch;
+    await new Promise((resolve, reject) => redirectServer.close(error => error ? reject(error) : resolve()));
+  }
+  assert.equal(countRows(path.join(directory, 'redirect.db'), 'owners'), 2);
   const activeChecksum = await sha256(sourcePath);
   await assert.rejects(rehearse({ ...rehearsal, target: sourcePath }), /target database already exists|sidecar or instance lock/);
   assert.equal(await sha256(sourcePath), activeChecksum);
@@ -762,6 +1038,11 @@ else if (action === 'download') {
   const wrongIdentity = path.join(directory, 'wrong-identity.txt');
   execFileSync('age-keygen', ['-o', wrongIdentity], { stdio: 'ignore' });
   await assert.rejects(rehearse({ ...rehearsal, identity: wrongIdentity, target: path.join(directory, 'wrong-key.db') }), /Decryption failed/);
+  const alert = path.join(directory, 'restore-alert');
+  const alertEvents = path.join(directory, 'restore-alert-events');
+  fs.writeFileSync(alert, `#!/usr/bin/env node\nrequire('node:fs').appendFileSync(${JSON.stringify(alertEvents)}, process.argv[2] + '\\n');\n`, { mode: 0o700 });
+  await assert.rejects(rehearseWithAlert({ ...rehearsal, identity: wrongIdentity, target: path.join(directory, 'wrong-key-alert.db') }, alert), /Decryption failed/);
+  assert.equal(fs.readFileSync(alertEvents, 'utf8'), 'sqlite_restore_rehearsal_failed\n');
   process.env.TEST_REMOTE_CORRUPT = '1';
   await assert.rejects(rehearse({ ...rehearsal, target: path.join(directory, 'corrupt.db') }), /does not match/);
   await assert.rejects(transferEncrypted({
@@ -771,6 +1052,7 @@ else if (action === 'download') {
   process.env.TEST_REMOTE_FAIL = '1';
   await assert.rejects(rehearse({ ...rehearsal, target: path.join(directory, 'failed-download.db') }), /adapter failed/);
   await assert.rejects(runBackup({ source: sourcePath, destDir, exportDir, recipient, transferCommand: adapter }), /adapter failed/);
+  await assert.rejects(planRetention(retentionOptions), /without a verified-transfer receipt/);
   for (const name of ['bad-key.db', 'missing-key.db', 'wrong-key.db', 'corrupt.db', 'failed-download.db']) {
     assert.equal(fs.existsSync(path.join(directory, name)), false);
   }
@@ -821,6 +1103,36 @@ test('scheduler reports backup failure and alerts, including alert delivery fail
     assert.equal(reports.at(-1).event, 'sqlite_backup_alert_failed');
   } finally {
     console.error = originalError;
+  }
+});
+
+test('failed size notification leaves backup status unhealthy even after successful backup', async t => {
+  const { directory, database, sourcePath, destDir } = makeFixture(t);
+  t.after(() => database.close());
+  const exportDir = path.join(directory, 'exports');
+  const bin = path.join(directory, 'bin');
+  fs.mkdirSync(destDir);
+  fs.mkdirSync(exportDir);
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, 'age'), "#!/usr/bin/env node\nprocess.stdout.write('age-encryption.org/v1\\n');process.stdout.write(Buffer.alloc(16*1024*1024));\n", { mode: 0o700 });
+  const alert = path.join(directory, 'alert');
+  fs.writeFileSync(alert, '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+  const statusFile = path.join(directory, 'status');
+  const oldPath = process.env.PATH;
+  process.env.PATH = `${bin}${path.delimiter}${oldPath || ''}`;
+  const originalError = console.error;
+  const originalLog = console.log;
+  console.error = () => {};
+  console.log = () => {};
+  try {
+    assert.equal(await runCycle({ source: sourcePath, destDir, exportDir, recipient: 'age1test' },
+      alert, () => false, 10000, statusFile), false);
+    assert.throws(() => checkStatus({ file: statusFile, maxAgeSeconds: 60 }), /failed/);
+    assert.equal(JSON.parse(fs.readFileSync(statusFile, 'utf8')).event, 'sqlite_backup_alert_failed');
+  } finally {
+    process.env.PATH = oldPath;
+    console.error = originalError;
+    console.log = originalLog;
   }
 });
 
@@ -885,6 +1197,13 @@ test('scheduler retries a transient transfer once, alerts and retains both local
     assert.equal(fs.readFileSync(alertLog, 'utf8').trim(), 'sqlite_backup_failed');
     assert.equal(fs.readdirSync(destDir).filter(name => name.endsWith('.sqlite')).length, 2);
     assert.equal(fs.readdirSync(exportDir).filter(name => name.endsWith('.age')).length, 2);
+    fs.unlinkSync(marker);
+    fs.writeFileSync(alert, '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+    const statusFile = path.join(directory, 'status');
+    assert.equal(await runCycle({ source: sourcePath, destDir, exportDir, recipient: 'age1test', transferCommand: transfer },
+      alert, () => false, 5000, statusFile), false);
+    assert.throws(() => checkStatus({ file: statusFile, maxAgeSeconds: 60 }), /failed/);
+    assert.equal(JSON.parse(fs.readFileSync(statusFile, 'utf8')).event, 'sqlite_backup_alert_failed');
   } finally {
     process.env.PATH = previousPath;
     console.error = originalError;
@@ -1110,6 +1429,118 @@ test('independent recovery checks alert on database, disk and backup status fail
   assert.ok(failed.alertFailures.every(item => item.event === 'sqlite_recovery_alert_failed'));
 });
 
+test('independent freshness check reports missing, failed, overdue and untransferred backups', async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'propinet-freshness-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const statusFile = path.join(directory, 'status.json');
+  const events = path.join(directory, 'alerts');
+  const alert = path.join(directory, 'alert');
+  fs.writeFileSync(alert, `#!/usr/bin/env node\nrequire('node:fs').appendFileSync(${JSON.stringify(events)}, process.argv[2] + '\\n');\n`, { mode: 0o700 });
+  const options = { statusFile, maxAgeSeconds: 60, maxSnapshotAgeSeconds: 60, alertCommand: alert };
+  await assert.rejects(checkBackupFreshness(options), /MISSING/);
+  recordStatus(statusFile, 'sqlite_backup_failed');
+  await assert.rejects(checkBackupFreshness(options), /FAILED/);
+  recordStatus(statusFile, 'sqlite_backup_local_complete', Date.now());
+  await assert.rejects(checkBackupFreshness(options), /INCOMPLETE/);
+  recordStatus(statusFile, 'sqlite_backup_transfer_verified', Date.now());
+  assert.equal((await checkBackupFreshness(options)).event, 'sqlite_backup_fresh');
+  recordStatus(statusFile, 'sqlite_backup_running');
+  assert.ok((await checkBackupFreshness(options)).runningSince);
+  const running = JSON.parse(fs.readFileSync(statusFile, 'utf8'));
+  running.timestamp -= 661000;
+  running.lastSuccess.timestamp -= 661000;
+  fs.writeFileSync(statusFile, JSON.stringify(running));
+  await assert.rejects(checkBackupFreshness(options), /OVERDUE/);
+  recordStatus(statusFile, 'sqlite_backup_transfer_verified', Date.now());
+  const status = JSON.parse(fs.readFileSync(statusFile, 'utf8'));
+  status.timestamp -= 61000;
+  fs.writeFileSync(statusFile, JSON.stringify(status));
+  await assert.rejects(checkBackupFreshness(options), /OVERDUE/);
+  assert.equal(fs.readFileSync(events, 'utf8').trim().split('\n').length, 5);
+  fs.writeFileSync(alert, '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+  await assert.rejects(checkBackupFreshness(options), /alert delivery failed/);
+});
+
+test('monitoring rejects invalid heartbeat and snapshot times even with large age limits', async t => {
+  const { directory, database, sourcePath } = makeFixture(t);
+  t.after(() => database.close());
+  const statusFile = path.join(directory, 'status.json');
+  const alertLog = path.join(directory, 'alerts');
+  const adapter = path.join(directory, 'alert');
+  fs.writeFileSync(adapter, `#!/bin/sh\nprintf '%s\\n' "$1" >> '${alertLog}'\n`, { mode: 0o700 });
+  const options = { database: sourcePath, statusFile, maxAgeSeconds: 10000000000,
+    maxSnapshotAgeSeconds: 10000000000, minFreeBytes: 0, alertCommand: adapter, requireTransfer: true };
+  recordStatus(statusFile, 'sqlite_backup_transfer_verified', 0);
+  assert.throws(() => checkStatus({ file: statusFile, maxAgeSeconds: options.maxAgeSeconds,
+    maxSnapshotAgeSeconds: options.maxSnapshotAgeSeconds }), /snapshot age/i);
+  assert.deepEqual((await checkRecoveryHealth(options)).failures.map(item => item.event),
+    ['sqlite_backup_status_unhealthy']);
+  const status = JSON.parse(fs.readFileSync(statusFile, 'utf8'));
+  status.timestamp = 0;
+  status.snapshotStartedAt = 1;
+  fs.writeFileSync(statusFile, JSON.stringify(status));
+  assert.throws(() => checkStatus({ file: statusFile, maxAgeSeconds: options.maxAgeSeconds }), /stale/);
+  assert.equal(fs.readFileSync(alertLog, 'utf8'), 'sqlite_backup_status_unhealthy\n');
+});
+
+test('failed disk monitor and stale scheduler heartbeat alert and return unhealthy', async t => {
+  const { directory, database, sourcePath } = makeFixture(t);
+  t.after(() => database.close());
+  const statusFile = path.join(directory, 'status.json');
+  const adapter = path.join(directory, 'alert');
+  const events = path.join(directory, 'alerts');
+  fs.writeFileSync(adapter, `#!/bin/sh\nprintf '%s\\n' "$1" >> '${events}'\n`, { mode: 0o700 });
+  recordStatus(statusFile, 'sqlite_backup_transfer_verified', Date.now() - 120000);
+  const status = JSON.parse(fs.readFileSync(statusFile, 'utf8'));
+  status.timestamp = Date.now() - 120000;
+  fs.writeFileSync(statusFile, JSON.stringify(status));
+  const options = { database: sourcePath, statusFile, maxAgeSeconds: 60,
+    minFreeBytes: 1, alertCommand: adapter, requireTransfer: true };
+  const original = fs.statfsSync;
+  try {
+    fs.statfsSync = () => { const error = new Error('synthetic statfs failure'); error.code = 'EIO'; throw error; };
+    const result = await checkRecoveryHealth(options);
+    assert.deepEqual(result.failures.map(item => item.event),
+      ['sqlite_disk_check_failed', 'sqlite_backup_status_unhealthy']);
+    assert.equal(result.failures[0].detail, 'EIO');
+    assert.deepEqual(fs.readFileSync(events, 'utf8').trim().split('\n'), result.failures.map(item => item.event));
+  } finally {
+    fs.statfsSync = original;
+  }
+  fs.writeFileSync(adapter, '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+  const result = spawnSync(process.execPath, [
+    path.join(__dirname, '..', 'scripts', 'check-recovery-health.js'),
+    '--database', sourcePath, '--status-file', statusFile, '--max-age-seconds', '60',
+    '--min-free-bytes', '0', '--alert-command', adapter, '--require-transfer'
+  ], { encoding: 'utf8' });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /sqlite_backup_status_unhealthy/);
+  assert.match(result.stderr, /sqlite_recovery_alert_failed/);
+});
+
+test('disk warning fires strictly below the configured free-byte threshold', async t => {
+  const { directory, database, sourcePath } = makeFixture(t);
+  t.after(() => database.close());
+  const statusFile = path.join(directory, 'status.json');
+  const alertLog = path.join(directory, 'disk-alerts');
+  const adapter = path.join(directory, 'disk-alert');
+  fs.writeFileSync(adapter, `#!/usr/bin/env node\nrequire('node:fs').appendFileSync(${JSON.stringify(alertLog)}, process.argv[2] + '\\n');\n`, { mode: 0o700 });
+  recordStatus(statusFile, 'sqlite_backup_transfer_verified', Date.now());
+  const original = fs.statfsSync;
+  const options = { database: sourcePath, statusFile, maxAgeSeconds: 60,
+    minFreeBytes: 300 * 1024 * 1024, alertCommand: adapter, requireTransfer: true };
+  try {
+    fs.statfsSync = () => ({ bavail: BigInt(options.minFreeBytes), bsize: 1n });
+    assert.deepEqual((await checkRecoveryHealth(options)).failures, []);
+    fs.statfsSync = () => ({ bavail: BigInt(options.minFreeBytes - 1), bsize: 1n });
+    assert.deepEqual((await checkRecoveryHealth(options)).failures.map(item => item.event), ['sqlite_disk_space_low']);
+    assert.equal(fs.readFileSync(alertLog, 'utf8'), 'sqlite_disk_space_low\n');
+  } finally {
+    fs.statfsSync = original;
+  }
+});
+
 test('scheduler runs immediately, reports failure and stops on SIGTERM', async t => {
   const { directory, database, sourcePath, destDir } = makeFixture(t);
   t.after(() => database.close());
@@ -1118,8 +1549,8 @@ test('scheduler runs immediately, reports failure and stops on SIGTERM', async t
   fs.mkdirSync(exportDir);
   const child = spawn(process.execPath, [
     path.join(__dirname, '..', 'scripts', 'schedule-sqlite-backup.js'),
-    '--source', `${sourcePath}.missing`, '--dest-dir', destDir,
-    '--export-dir', exportDir, '--recipient', 'age1test', '--interval-seconds', '60'
+    '--source', sourcePath, '--dest-dir', destDir,
+    '--export-dir', exportDir, '--recipient', 'age1invalid', '--interval-seconds', '60'
   ], { stdio: ['ignore', 'pipe', 'pipe'] });
   let errors = '';
   child.stderr.setEncoding('utf8');

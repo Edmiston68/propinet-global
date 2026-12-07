@@ -21,34 +21,46 @@ const getLaunchFeatures = (environment = process.env) => Object.fromEntries(
   ])
 );
 
-const featureForRequest = request => {
+const featuresForRequest = request => {
   const path = String(request.originalUrl || '').split('?', 1)[0].toLowerCase();
-  if (path.startsWith('/api/auth/')) return 'authentication';
+  const method = String(request.method || 'GET').toUpperCase();
+  if (path.startsWith('/api/auth/')) return ['authentication'];
   if (
-    path.startsWith('/api/listings')
-    || path.startsWith('/api/saved-listings')
-    || path.startsWith('/api/reports')
-    || path.startsWith('/api/admin/listings')
-    || path.startsWith('/api/admin/reports')
-    || path.startsWith('/api/admin/external-property-listings')
+    path === '/api/health'
+    || path === '/api/launch-config'
+    || path === '/api/ready'
+    || path === '/api/monetization/catalog'
+    || path.startsWith('/api/monetization/webhooks/')
   ) {
-    return 'marketplace';
+    return [];
   }
-  if (path.startsWith('/api/messages')) return 'enquiries';
-  return null;
+  if (!path.startsWith('/api/')) return [];
+  if (path.startsWith('/api/messages')) return ['enquiries', 'authentication'];
+  const publicMarketplaceRead = method === 'GET' && (
+    path === '/api/listings'
+    || path.startsWith('/api/listings/')
+    || path === '/api/investment-opportunities'
+    || path.startsWith('/api/investment-opportunities/')
+    || path === '/api/monetization/advertisements'
+  );
+  return publicMarketplaceRead
+    ? ['marketplace']
+    : ['marketplace', 'authentication'];
 };
+
+const featureForRequest = request => featuresForRequest(request)[0] || null;
 
 const createLaunchFeatureGate = (environment = process.env) => {
   const features = getLaunchFeatures(environment);
   return (request, response, next) => {
-    const feature = featureForRequest(request);
-    if (!feature || features[feature]) {
+    const disabledFeature = featuresForRequest(request).find(feature => !features[feature]);
+    if (!disabledFeature) {
       next();
       return;
     }
     response.status(503).json({
-      message: `${feature[0].toUpperCase()}${feature.slice(1)} is temporarily unavailable during production verification.`,
-      feature
+      message: `${disabledFeature[0].toUpperCase()}${disabledFeature.slice(1)} is temporarily unavailable during production verification.`,
+      feature: disabledFeature
     });
   };
 };
@@ -57,5 +69,6 @@ module.exports = {
   FEATURE_NAMES,
   createLaunchFeatureGate,
   featureForRequest,
+  featuresForRequest,
   getLaunchFeatures
 };

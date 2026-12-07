@@ -1,0 +1,112 @@
+name: Deploy staging
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_sha:
+        description: Full 40-character release commit SHA
+        required: true
+        type: string
+      rollback_sha:
+        description: Full 40-character approved prior release commit SHA
+        required: true
+        type: string
+      confirmation:
+        description: Type DEPLOY-STAGING to explicitly trigger this approved staging workflow
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: propinet-staging-deployment
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/release/staging-2026-12-01'
+    runs-on: ubuntu-latest
+    environment: staging
+    env:
+      EXPECTED_SHA: ${{ inputs.release_sha }}
+      ROLLBACK_SHA: ${{ inputs.rollback_sha }}
+      CONFIRMATION: ${{ inputs.confirmation }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ inputs.release_sha }}
+      - name: Validate release controls
+        run: |
+          test "$CONFIRMATION" = "DEPLOY-STAGING"
+          printf '%s' "$EXPECTED_SHA" | grep -Eq '^[0-9a-f]{40}$'
+          test "$EXPECTED_SHA" = "$(git rev-parse HEAD)"
+          test "$EXPECTED_SHA" = "$(git ls-remote origin refs/heads/release/staging-2026-12-01 | cut -f1)"
+          printf '%s' "$ROLLBACK_SHA" | grep -Eq '^[0-9a-f]{40}$'
+          test "$ROLLBACK_SHA" != "$EXPECTED_SHA"
+          git cat-file -e "${ROLLBACK_SHA}^{commit}"
+          git merge-base --is-ancestor "$ROLLBACK_SHA" "$EXPECTED_SHA"
+          ruby <<'RUBY'
+          require 'yaml'
+
+          blueprint = YAML.safe_load_file('deployment/render.staging.template.yaml')
+          previews = blueprint.fetch('previews')
+          service = blueprint.fetch('services').fetch(0)
+          environment = service.fetch('envVars').to_h { |entry| [entry.fetch('key'), entry] }
+          abort 'Staging previews must be disabled' unless previews.fetch('generation') == 'off'
+          abort 'Staging service branch is invalid' unless service.fetch('branch') == 'release/staging-2026-12-01'
+          abort 'Staging auto-deploy must remain off' unless service.fetch('autoDeployTrigger') == 'off'
+          abort 'Staging must use one instance' unless service.fetch('numInstances') == 1
+          abort 'Staging must use SQLite' unless environment.fetch('DATABASE_BACKEND').fetch('value') == 'sqlite'
+          %w[
+            AUTHENTICATION_ENABLED
+            MARKETPLACE_ENABLED
+            ENQUIRIES_ENABLED
+            PAYMENTS_ENABLED
+            PAYMENTS_COMPLIANCE_APPROVED
+            PAYMENTS_VERIFICATION_TESTED
+            INVESTMENT_FEES_COMPLIANCE_APPROVED
+          ].each do |name|
+            abort "#{name} must remain false" unless environment.fetch(name).fetch('value') == 'false'
+          end
+          RUBY
+      - name: Require successful CI for the exact release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ci_run_id="$(
+            gh api "repos/${GITHUB_REPOSITORY}/actions/runs?head_sha=${EXPECTED_SHA}&event=push&per_page=100" \
+              --jq ".workflow_runs | map(select(.path == \".github/workflows/ci.yml\" and .head_sha == \"${EXPECTED_SHA}\" and .conclusion == \"success\")) | .[0].id // empty"
+          )"
+          test -n "$ci_run_id"
+          test "$(
+            gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${ci_run_id}/jobs?per_page=100" \
+              --jq '[.jobs[] | select(.conclusion != "success")] | length'
+          )" = "0"
+          test "$(
+            gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${ci_run_id}/jobs?per_page=100" \
+              --jq '.jobs | length'
+          )" = "4"
+      - name: Validate staging connection settings
+        env:
+          RENDER_STAGING_DEPLOY_HOOK_URL: ${{ secrets.RENDER_STAGING_DEPLOY_HOOK_URL }}
+          RENDER_STAGING_API_KEY: ${{ secrets.RENDER_STAGING_API_KEY }}
+          RENDER_STAGING_SERVICE_ID: ${{ vars.RENDER_STAGING_SERVICE_ID }}
+          RENDER_STAGING_OWNER_ID: ${{ vars.RENDER_STAGING_OWNER_ID }}
+          STAGING_API_ORIGIN: ${{ vars.STAGING_API_ORIGIN }}
+        run: |
+          test -n "$RENDER_STAGING_DEPLOY_HOOK_URL"
+          test -n "$RENDER_STAGING_API_KEY"
+          test -n "$RENDER_STAGING_SERVICE_ID"
+          test -n "$RENDER_STAGING_OWNER_ID"
+          node -e "require('./scripts/verify-staging-deployment').parseOrigin(process.env.STAGING_API_ORIGIN)"
+      - name: Deploy, verify and roll back on failure
+        env:
+          RENDER_STAGING_DEPLOY_HOOK_URL: ${{ secrets.RENDER_STAGING_DEPLOY_HOOK_URL }}
+          RENDER_STAGING_API_KEY: ${{ secrets.RENDER_STAGING_API_KEY }}
+          RENDER_STAGING_SERVICE_ID: ${{ vars.RENDER_STAGING_SERVICE_ID }}
+          RENDER_STAGING_OWNER_ID: ${{ vars.RENDER_STAGING_OWNER_ID }}
+          STAGING_API_ORIGIN: ${{ vars.STAGING_API_ORIGIN }}
+        run: node scripts/trigger-staging-deployment.js

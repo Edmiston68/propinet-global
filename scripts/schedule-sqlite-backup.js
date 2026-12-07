@@ -4,6 +4,37 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const { recordStatus } = require('./sqlite-backup-status');
+const minimumBackupReserveBytes = 256 * 1024 * 1024;
+
+const assertBackupCapacity = (source, minimumReserveBytes = minimumBackupReserveBytes) => {
+  if (!Number.isSafeInteger(minimumReserveBytes) || minimumReserveBytes < 1) {
+    throw new Error('Minimum backup reserve must be a positive integer.');
+  }
+  const databasePath = path.resolve(source);
+  const files = [databasePath, `${databasePath}-wal`, `${databasePath}-shm`, `${databasePath}-journal`];
+  const databaseStat = fs.lstatSync(databasePath);
+  if (!databaseStat.isFile() || databaseStat.isSymbolicLink() || databaseStat.nlink !== 1) {
+    throw new Error('Backup capacity requires a regular SQLite database without links.');
+  }
+  let databaseBytes = 0n;
+  for (const file of files) {
+    try {
+      databaseBytes += BigInt(fs.statSync(file, { bigint: true }).size);
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+  }
+  const disk = fs.statfsSync(path.dirname(databasePath), { bigint: true });
+  const availableBytes = disk.bavail * disk.bsize;
+  const workBytes = databaseBytes * 3n + BigInt(64 * 1024 * 1024);
+  const requiredBytes = workBytes > BigInt(minimumReserveBytes) ? workBytes : BigInt(minimumReserveBytes);
+  if (availableBytes < requiredBytes) {
+    const error = new Error('Insufficient disk capacity for a verified local and encrypted backup; preserve existing recovery points.');
+    error.code = 'SQLITE_DISK_SPACE_LOW';
+    throw error;
+  }
+  return { availableBytes: Number(availableBytes), requiredBytes: Number(requiredBytes) };
+};
 
 const supervisedBackup = (options, timeoutMs) => new Promise((resolve, reject) => {
   const args = [
@@ -51,8 +82,8 @@ const supervisedBackup = (options, timeoutMs) => new Promise((resolve, reject) =
   });
 });
 
-const alertFailure = command => new Promise((resolve, reject) => {
-  const child = spawn(command, ['sqlite_backup_failed'], { stdio: 'ignore', shell: false });
+const alertFailure = (command, event = 'sqlite_backup_failed') => new Promise((resolve, reject) => {
+  const child = spawn(command, [event], { stdio: 'ignore', shell: false });
   const timer = setTimeout(() => child.kill('SIGKILL'), 30000);
   child.once('error', error => {
     clearTimeout(timer);
@@ -65,14 +96,36 @@ const alertFailure = command => new Promise((resolve, reject) => {
   });
 });
 
+const alertOnBackupSize = async (result, command) => {
+  if (!Number.isSafeInteger(result.encrypted?.bytes) || result.encrypted.bytes < 0) {
+    throw new Error('Backup worker did not report a valid encrypted size.');
+  }
+  if (result.encrypted.bytes < 16 * 1024 * 1024) return true;
+  console.error(JSON.stringify({ event: 'sqlite_backup_size_high', bytes: result.encrypted.bytes }));
+  if (!command) {
+    console.error(JSON.stringify({ event: 'sqlite_backup_alert_failed', error: 'Backup size alert command is not configured.' }));
+    return false;
+  }
+  try {
+    await alertFailure(command, 'sqlite_backup_size_high');
+    return true;
+  } catch (error) {
+    console.error(JSON.stringify({ event: 'sqlite_backup_alert_failed', error: error.message }));
+    return false;
+  }
+};
+
 const runCycle = async (options, alertCommand, shouldStop = () => false, timeoutMs = 600000, statusFile) => {
+  let alertDeliveryFailed = false;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
+      assertBackupCapacity(options.source);
       if (statusFile) recordStatus(statusFile, 'sqlite_backup_running');
       const result = await supervisedBackup(options, timeoutMs);
-      if (statusFile) recordStatus(statusFile, result.event, result.snapshotStartedAt);
       console.log(JSON.stringify(result));
-      return true;
+      const alerted = await alertOnBackupSize(result, alertCommand) && !alertDeliveryFailed;
+      if (statusFile) recordStatus(statusFile, alerted ? result.event : 'sqlite_backup_alert_failed', result.snapshotStartedAt);
+      return alerted;
     } catch (error) {
       console.error(JSON.stringify({ event: 'sqlite_backup_failed', error: error.message }));
       if (statusFile) {
@@ -84,8 +137,12 @@ const runCycle = async (options, alertCommand, shouldStop = () => false, timeout
       }
       if (alertCommand) {
         try {
-          await alertFailure(alertCommand);
+          await alertFailure(
+            alertCommand,
+            error.code === 'SQLITE_DISK_SPACE_LOW' ? 'sqlite_disk_space_low' : 'sqlite_backup_failed'
+          );
         } catch (alertError) {
+          alertDeliveryFailed = true;
           console.error(JSON.stringify({ event: 'sqlite_backup_alert_failed', error: alertError.message }));
         }
       }
@@ -210,4 +267,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { runCycle, startScheduler };
+module.exports = { assertBackupCapacity, runCycle, startScheduler, alertOnBackupSize };

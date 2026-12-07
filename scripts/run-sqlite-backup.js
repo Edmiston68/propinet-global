@@ -4,6 +4,7 @@ const path = require('node:path');
 const { acquireBackupJobLock, createBackup } = require('./backup-sqlite');
 const { exportBackup } = require('./export-sqlite');
 const { transferEncrypted } = require('./transfer-encrypted-backup');
+const { writeReceipt } = require('./backup-retention');
 
 const runBackup = async ({ source, destDir, exportDir, recipient, pauseWrites = false, transferCommand }) => {
   if (!source || !destDir || !exportDir || !recipient) {
@@ -26,7 +27,8 @@ const runBackup = async ({ source, destDir, exportDir, recipient, pauseWrites = 
     const transfer = transferCommand
       ? await transferEncrypted({ file: encrypted.path, command: transferCommand, expectedChecksum: encrypted.checksum })
       : null;
-    return { backup, encrypted, transfer, snapshotStartedAt };
+    const receipt = writeReceipt({ backup, encrypted, transfer, snapshotStartedAt });
+    return { backup, encrypted, transfer, snapshotStartedAt, receipt };
   } finally {
     release();
   }

@@ -5,6 +5,17 @@ const PLACEHOLDER_PATTERN = /^(?:replace-with|your[-_])|your[-_](?:domain|verifi
 const readValue = (name) => String(process.env[name] || '').trim();
 const configuredValue = (value) => Boolean(value) && !PLACEHOLDER_PATTERN.test(value);
 
+const stagingEmailOnly = () => {
+  const value = readValue('STAGING_EMAIL_ONLY');
+  if (!value || value === 'false') return false;
+  if (value !== 'true' || [
+    'AUTHENTICATION_ENABLED', 'MARKETPLACE_ENABLED', 'ENQUIRIES_ENABLED', 'PAYMENTS_ENABLED'
+  ].some(name => readValue(name) !== 'false')) {
+    throw new Error('STAGING_EMAIL_ONLY requires all customer and payment features explicitly disabled.');
+  }
+  return true;
+};
+
 const normalizePhoneNumber = (value) => {
   let number = String(value || '').trim().replace(/[\s().-]/g, '');
   if (/^0\d{10}$/.test(number)) number = `+234${number.slice(1)}`;
@@ -23,7 +34,7 @@ const getNotificationConfig = () => {
 
   return {
     emailConfigured: configuredValue(emailFrom) && configuredValue(resendApiKey),
-    smsConfigured: configuredValue(twilioAccountSid)
+    smsConfigured: !stagingEmailOnly() && configuredValue(twilioAccountSid)
       && configuredValue(twilioAuthToken)
       && Boolean(twilioFromNumber),
     emailFrom,
@@ -41,7 +52,7 @@ const validateProductionConfig = () => {
   const missing = [];
   if (!configuredValue(readValue('ADMIN_EMAIL'))) missing.push('a deliverable ADMIN_EMAIL address');
   if (!config.emailConfigured) missing.push('RESEND_API_KEY and EMAIL_FROM');
-  if (!config.smsConfigured) {
+  if (!stagingEmailOnly() && !config.smsConfigured) {
     missing.push('TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, and TWILIO_FROM_NUMBER');
   }
   if (missing.length) {
@@ -72,6 +83,7 @@ const deliverEmail = async ({ to, subject, text, sensitive = false }) => {
         'Content-Type': 'application/json'
       },
       body: JSON.stringify({ from: config.emailFrom, to, subject, text }),
+      redirect: 'error',
       signal: AbortSignal.timeout(10000)
     });
 
@@ -108,6 +120,7 @@ const deliverSms = async ({ to, text }) => {
           'Content-Type': 'application/x-www-form-urlencoded'
         },
         body: form,
+        redirect: 'error',
         signal: AbortSignal.timeout(10000)
       }
     );
@@ -226,7 +239,9 @@ const logNotificationConfiguration = () => {
     console.warn('Email notifications are disabled; configure RESEND_API_KEY and EMAIL_FROM.');
   }
   if (!config.smsConfigured) {
-    console.warn('SMS notifications are disabled; configure TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, and TWILIO_FROM_NUMBER.');
+    console.warn(stagingEmailOnly()
+      ? 'SMS notifications are disabled in staging email-only mode.'
+      : 'SMS notifications are disabled; configure TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, and TWILIO_FROM_NUMBER.');
   }
 };
 

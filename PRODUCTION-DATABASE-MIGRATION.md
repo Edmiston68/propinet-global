@@ -55,6 +55,10 @@ test requirements are documented in
   managed-provider operations, migration behavior, or recovery readiness.
   Stage 1 adapter tests use mocks and do not prove compatibility with a
   provider's real TLS endpoint or network failure behavior.
+- The legacy API parity test exercises only the development-only local
+  adapter with no explicit `DATABASE_BACKEND` or `DATABASE_URL` in the
+  application process. It is not a test of the production PostgreSQL
+  backend or approval to replace the staging SQLite configuration.
 
 ## PostgreSQL is a go-live blocker
 

@@ -117,7 +117,7 @@ test('disabled gates block canonical and mixed-case production routes', () => {
   }
 });
 
-test('each feature gate can be enabled independently without opening the others', () => {
+test('feature gates can be enabled independently without bypassing authentication', () => {
   const routeByFeature = {
     authentication: '/API/AUTH/register?source=test',
     marketplace: '/API/LISTINGS?sort=test',
@@ -148,8 +148,12 @@ test('each feature gate can be enabled independently without opening the others'
         },
         () => calls.push('next')
       );
-      if (feature === enabledFeature) {
+      if (feature === enabledFeature
+        && (feature === 'authentication' || feature === 'marketplace')) {
         assert.deepEqual(calls, ['next'], `${feature} should be enabled independently`);
+      } else if (feature === enabledFeature && feature === 'enquiries') {
+        assert.equal(calls[0], 503, 'enquiries still require authentication');
+        assert.equal(calls[1].feature, 'authentication');
       } else {
         assert.equal(calls[0], 503, `${feature} should remain disabled`);
         assert.equal(calls[1].feature, feature);
@@ -171,4 +175,70 @@ test('query strings remain ignored and unrelated routes are not gated', () => {
     featureForRequest({ originalUrl: '/api/listings?next=/api/AUTH/register' }),
     'marketplace'
   );
+});
+
+test('marketplace gate controls public investment and advertisement routes independently of authentication', () => {
+  for (const enabled of [false, true]) {
+    const gate = createLaunchFeatureGate({ ...productionEnvironment,
+      MARKETPLACE_ENABLED: String(enabled), AUTHENTICATION_ENABLED: 'false' });
+    for (const originalUrl of ['/api/investment-opportunities', '/API/INVESTMENT-OPPORTUNITIES/7?view=full',
+      '/api/monetization/advertisements', '/API/MONETIZATION/ADVERTISEMENTS?view=full']) {
+      const calls = [];
+      gate({ originalUrl }, { status(code) { calls.push(code); return this; },
+        json(body) { calls.push(body.feature); } }, () => calls.push('next'));
+      assert.deepEqual(calls, enabled ? ['next'] : [503, 'marketplace']);
+    }
+    const calls = [];
+    gate({ originalUrl: '/api/auth/login' }, { status(code) { calls.push(code); return this; },
+      json(body) { calls.push(body.feature); } }, () => calls.push('next'));
+    assert.deepEqual(calls, [503, 'authentication']);
+  }
+});
+
+test('disabled authentication blocks every protected non-auth route even when marketplace is enabled', () => {
+  const gate = createLaunchFeatureGate({
+    ...productionEnvironment,
+    AUTHENTICATION_ENABLED: 'false',
+    MARKETPLACE_ENABLED: 'true',
+    ENQUIRIES_ENABLED: 'true'
+  });
+  for (const [method, originalUrl] of [
+    ['POST', '/api/listings'],
+    ['POST', '/api/investment-opportunities/1/orders'],
+    ['GET', '/api/investment-orders'],
+    ['POST', '/api/investor-groups'],
+    ['GET', '/api/monetization/account'],
+    ['POST', '/api/monetization/campaigns'],
+    ['PATCH', '/api/cleaning-requests/1'],
+    ['GET', '/api/admin/dashboard']
+  ]) {
+    const calls = [];
+    gate({ method, originalUrl }, { status(code) { calls.push(code); return this; },
+      json(body) { calls.push(body.feature); } }, () => calls.push('next'));
+    assert.deepEqual(calls, [503, 'authentication'], `${method} ${originalUrl} must require authentication`);
+  }
+  for (const originalUrl of [
+    '/api/health',
+    '/api/ready',
+    '/api/launch-config',
+    '/api/monetization/catalog',
+    '/api/monetization/webhooks/paystack'
+  ]) {
+    const calls = [];
+    gate({ method: 'GET', originalUrl }, {}, () => calls.push('next'));
+    assert.deepEqual(calls, ['next'], `${originalUrl} must remain independently available`);
+  }
+});
+
+test('disabled marketplace blocks protected routes before authentication details are exposed', () => {
+  const gate = createLaunchFeatureGate({
+    ...productionEnvironment,
+    AUTHENTICATION_ENABLED: 'false',
+    MARKETPLACE_ENABLED: 'false'
+  });
+  const calls = [];
+  gate({ method: 'POST', originalUrl: '/api/investment-orders/2/cancel' },
+    { status(code) { calls.push(code); return this; }, json(body) { calls.push(body.feature); } },
+    () => calls.push('next'));
+  assert.deepEqual(calls, [503, 'marketplace']);
 });

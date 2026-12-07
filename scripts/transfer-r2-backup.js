@@ -18,6 +18,14 @@ const configuration = env => {
   if (!endpoint || !bucket || !prefix || !accessKeyId || !secretAccessKey) {
     throw new Error('R2 endpoint, bucket, prefix and credentials are required.');
   }
+  if ([accessKeyId, secretAccessKey].some(value => typeof value !== 'string' || !value.trim() || value !== value.trim())) {
+    throw new Error('R2 credentials must be non-empty strings without surrounding whitespace.');
+  }
+  if ([accessKeyId, secretAccessKey].some(value =>
+    /^(?:placeholder|replace|change|your|example|dummy|sample|todo|test(?:[-_]|$)|xxx|<|\$\{)/i.test(value)
+    || /^(.)\1+$/.test(value))) {
+    throw new Error('R2 credentials must not contain placeholder values.');
+  }
   if (!/^https:\/\/[a-f0-9]{32}\.(?:eu\.)?r2\.cloudflarestorage\.com$/i.test(endpoint)) {
     throw new Error('R2 endpoint must be an HTTPS Cloudflare account endpoint without a path.');
   }

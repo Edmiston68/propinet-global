@@ -84,6 +84,12 @@ test('R2 adapter rejects missing or unsafe configuration and invalid object keys
   for (const field of Object.keys(config)) {
     assert.throws(() => createAdapter({ ...config, [field]: '' }, mockStorage()), /required/);
   }
+  for (const field of ['R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY']) {
+    for (const value of ['   ', ` ${config[field]}`, `${config[field]}\n`, 'placeholder',
+      'replace-with-secret', 'your_access_key', '<secret>', 'aaaaaaaa']) {
+      assert.throws(() => createAdapter({ ...config, [field]: value }, mockStorage()), /credentials/);
+    }
+  }
   for (const endpoint of ['http://example.com', 'https://example.com', `${config.R2_ENDPOINT}/path`]) {
     assert.throws(() => createAdapter({ ...config, R2_ENDPOINT: endpoint }, mockStorage()), /endpoint/);
   }
@@ -272,6 +278,12 @@ Module._load = function(request, parent, isMain) {
   ], { env, encoding: 'utf8' });
   const result = JSON.parse(output);
   assert.equal(result.event, 'sqlite_backup_transfer_verified');
+  fs.renameSync(database, `${database}.unavailable`);
+  fs.renameSync(backupDir, `${backupDir}.unavailable`);
+  fs.renameSync(exportDir, `${exportDir}.unavailable`);
+  assert.equal(fs.existsSync(database), false);
+  assert.equal(fs.existsSync(backupDir), false);
+  assert.equal(fs.existsSync(exportDir), false);
   const downloaded = path.join(recoveryDir, 'retrieved.age');
   execFileSync(adapter, ['download', result.transfer.key, downloaded], { env });
   const target = path.join(recoveryDir, 'restored.db');
@@ -287,4 +299,11 @@ Module._load = function(request, parent, isMain) {
   } finally {
     restored.close();
   }
+  const remoteObject = path.join(remoteDir, result.transfer.key);
+  fs.renameSync(remoteObject, `${remoteObject}.unavailable`);
+  const missingTarget = path.join(recoveryDir, 'missing.age');
+  const missing = spawnSync(adapter, ['download', result.transfer.key, missingTarget], { env, encoding: 'utf8' });
+  assert.ifError(missing.error);
+  assert.notEqual(missing.status, 0);
+  assert.equal(fs.existsSync(missingTarget), false);
 });

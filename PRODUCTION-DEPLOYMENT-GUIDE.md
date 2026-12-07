@@ -219,13 +219,16 @@ docker exec <container> node scripts/backup-sqlite.js
   `propinet.db.backup-<UTC timestamp>-<id>.sqlite`. Set `BACKUP_DIR` to use
   another mounted path. A new backup never overwrites an older one.
 - It checks `integrity_check` and `foreign_key_check` and exits non-zero on
-  failure, in which case no backup is kept.
+  failure. A failure can occur after publication; inspect and preserve the
+  backup directory rather than assuming no backup was kept.
 - Copy the backup off the volume (for example `docker cp`) and record its
   `sha256sum`. A backup on the same volume does not survive loss of the volume.
 
 **Restore safely:**
 
-1. Stop the API container (exactly one instance must use the volume).
+1. Obtain owner approval and establish recovery access to the disk and tools
+   with all database users stopped; do not assume access remains after shutdown.
+   Then stop and verify all database users, including the API.
 2. Verify the chosen backup (`integrity_check` ok, zero `foreign_key_check`
    rows) and its checksum.
 3. Move, do not delete, `propinet.db`, `propinet.db-wal` and `propinet.db-shm`
@@ -242,11 +245,11 @@ docker exec <container> node scripts/backup-sqlite.js
 6. Start the API, confirm `/api/ready` returns 200, and re-run the integrity and
    foreign-key checks on the restored file.
 
-**Not yet configured:** backup scheduling, backup encryption and off-site
-storage. Until the owner approves and configures them, backups are manual,
-unencrypted and stored on the same volume unless copied elsewhere. Do not call
-the backup arrangement production-ready before they exist and a restore has
-been rehearsed on the deployed service.
+**Not yet operationally verified:** the optional scheduler, encrypted off-site
+storage, alerts and independent recovery. The basic backup command creates a
+plaintext local copy; encryption and transfer require separately configured
+tools. Do not call the backup arrangement production-ready before the controls
+are approved, configured and tested in their real operating environment.
 
 ## Payments
 
