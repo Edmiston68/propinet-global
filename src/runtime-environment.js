@@ -1,4 +1,5 @@
 const net = require('node:net');
+const { spawnSync } = require('node:child_process');
 
 const deploymentMarkers = [
   ['NETLIFY', ['true']],
@@ -144,10 +145,25 @@ const validateAdminBootstrapEnvironment = (environment = process.env) => {
   return production;
 };
 
+const validateAgeRecipient = recipient => {
+  if (typeof recipient !== 'string' || !/^age1\S+$/.test(recipient)) {
+    throw new Error('Staging backup requires a working age executable and valid public recipient.');
+  }
+  const result = spawnSync('age', ['-r', recipient], {
+    input: Buffer.alloc(0),
+    timeout: 10000,
+    maxBuffer: 4096
+  });
+  if (result.error || result.status !== 0) {
+    throw new Error('Staging backup requires a working age executable and valid public recipient.');
+  }
+};
+
 module.exports = {
   isDevelopmentEnvironment,
   isProductionEnvironment,
   parseTrustProxySetting,
   validateJwtSecretEnvironment,
-  validateAdminBootstrapEnvironment
+  validateAdminBootstrapEnvironment,
+  validateAgeRecipient
 };

@@ -1,14 +1,162 @@
 #!/usr/bin/env node
-const { parseOrigin, verifyReadyDeployment } = require('./verify-staging-deployment');
+const { parseOrigin, parseStagingOrigin, verifyReadyDeployment } = require('./verify-staging-deployment');
+const {
+  parseTrustProxySetting,
+  validateAdminBootstrapEnvironment,
+  validateJwtSecretEnvironment,
+  validateAgeRecipient
+} = require('../src/runtime-environment');
+const { parseAllowedOrigins } = require('../src/origins');
+const { normalizeEmail, parseStagingEmailAllowlist } = require('../src/staging-email-isolation');
 const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
 
+const expectedServiceName = 'propinet-global-staging-1208';
+const expectedServiceBranch = 'release/staging-2026-12-01';
+const notificationPlaceholderPattern = /^(?:replace-with|your[-_])|your[-_](?:domain|verified)|example\.com/i;
+const r2PlaceholderPattern = /^(?:placeholder|replace|change|your|example|dummy|sample|todo|test(?:[-_]|$)|xxx|<|\$\{)/i;
+
+const configuredValue = value => (
+  typeof value === 'string'
+  && Boolean(value.trim())
+  && !notificationPlaceholderPattern.test(value.trim())
+);
+
+const validEmail = value => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(value || '').trim());
+
+const validR2Endpoint = value => (
+  /^https:\/\/[a-f0-9]{32}\.(?:eu\.)?r2\.cloudflarestorage\.com$/i.test(String(value || ''))
+);
+
+const validR2Bucket = value => (
+  /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(String(value || ''))
+);
+
+const validR2Prefix = value => (
+  /^[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*$/.test(String(value || ''))
+  && String(value).split('/')[0] === 'staging'
+  && Buffer.byteLength(String(value), 'utf8') <= 900
+);
+
+const validR2Credential = value => (
+  typeof value === 'string'
+  && Boolean(value)
+  && value === value.trim()
+  && !r2PlaceholderPattern.test(value)
+  && !/^(.)\1+$/.test(value)
+);
+
+const assert = (condition, message) => {
+  if (!condition) throw new Error(message);
+};
+
+const failForSettings = names => {
+  throw new Error(`Staging isolation preflight found invalid or missing settings: ${names.join(', ')}.`);
+};
+
+const validateStagingEnvironment = (settings, expectedApiOrigin, expectedFrontendOrigin) => {
+  const required = {
+    NODE_ENV: 'production',
+    DATABASE_BACKEND: 'sqlite',
+    DATABASE_PATH: '/app/data/propinet.db',
+    REQUIRED_SQLITE_MOUNT_PATH: '/app/data',
+    BACKUP_DIR: '/app/data/backups',
+    STAGING_BACKUP_ENABLED: 'true',
+    STAGING_BACKUP_R2_WRITE_APPROVED: 'true',
+    BACKUP_ALERT_COMMAND: '/app/scripts/backup-alert.js',
+    BACKUP_ALERT_STATE_DIR: '/app/data/backups',
+    STAGING_EMAIL_ONLY: 'true',
+    STAGING_EMAIL_PROVIDER_ISOLATION_APPROVED: 'true',
+    AUTHENTICATION_ENABLED: 'false',
+    MARKETPLACE_ENABLED: 'false',
+    ENQUIRIES_ENABLED: 'false',
+    PAYMENTS_ENABLED: 'false',
+    PAYMENTS_COMPLIANCE_APPROVED: 'false',
+    PAYMENTS_VERIFICATION_TESTED: 'false',
+    INVESTMENT_FEES_COMPLIANCE_APPROVED: 'false'
+  };
+  const invalidFixed = Object.entries(required)
+    .filter(([name, value]) => settings.get(name) !== value)
+    .map(([name]) => name);
+  if (invalidFixed.length) failForSettings(invalidFixed);
+
+  const environment = Object.fromEntries(settings);
+  try {
+    validateJwtSecretEnvironment(environment);
+  } catch {
+    failForSettings(['JWT_SECRET']);
+  }
+  try {
+    validateAdminBootstrapEnvironment(environment);
+  } catch {
+    failForSettings(['ADMIN_EMAIL', 'ADMIN_PASSWORD']);
+  }
+  try {
+    parseTrustProxySetting(environment.TRUST_PROXY);
+  } catch {
+    failForSettings(['TRUST_PROXY']);
+  }
+  try {
+    const allowedOrigins = parseAllowedOrigins(environment.CORS_ORIGIN, { production: true });
+    const frontendOrigin = parseStagingOrigin(expectedFrontendOrigin);
+    assert(
+      frontendOrigin !== parseStagingOrigin(expectedApiOrigin)
+      && allowedOrigins.size === 1 && allowedOrigins.has(frontendOrigin),
+      'CORS does not exactly match the approved staging frontend origin.'
+    );
+  } catch {
+    failForSettings(['CORS_ORIGIN', 'STAGING_FRONTEND_ORIGIN']);
+  }
+  const invalidEmail = [
+    !configuredValue(environment.RESEND_API_KEY) && 'RESEND_API_KEY',
+    !configuredValue(environment.EMAIL_FROM) && 'EMAIL_FROM',
+    !(configuredValue(environment.ADMIN_EMAIL) && validEmail(environment.ADMIN_EMAIL)) && 'ADMIN_EMAIL',
+    !validEmail(environment.BACKUP_ALERT_EMAIL) && 'BACKUP_ALERT_EMAIL'
+  ].filter(Boolean);
+  try {
+    const allowlist = parseStagingEmailAllowlist(environment.STAGING_EMAIL_ALLOWLIST);
+    if (!allowlist.has(normalizeEmail(environment.ADMIN_EMAIL))
+      || !allowlist.has(normalizeEmail(environment.BACKUP_ALERT_EMAIL))) {
+      invalidEmail.push('STAGING_EMAIL_ALLOWLIST');
+    }
+  } catch {
+    invalidEmail.push('STAGING_EMAIL_ALLOWLIST');
+  }
+  if (invalidEmail.length) failForSettings(invalidEmail);
+  const invalidBackup = [
+    !/^age1\S+$/.test(String(environment.BACKUP_AGE_RECIPIENT || '')) && 'BACKUP_AGE_RECIPIENT',
+    !validR2Endpoint(environment.R2_ENDPOINT) && 'R2_ENDPOINT',
+    !validR2Bucket(environment.R2_BUCKET_NAME) && 'R2_BUCKET_NAME',
+    !validR2Prefix(environment.R2_BACKUP_PREFIX) && 'R2_BACKUP_PREFIX',
+    !validR2Credential(environment.R2_ACCESS_KEY_ID) && 'R2_ACCESS_KEY_ID',
+    !validR2Credential(environment.R2_SECRET_ACCESS_KEY) && 'R2_SECRET_ACCESS_KEY'
+  ].filter(Boolean);
+  if (invalidBackup.length) failForSettings(invalidBackup);
+  const prohibited = ['DATABASE_URL', 'LOCAL_POSTGRES_URL', 'LOCAL_POSTGRES_DATABASE',
+    'LOCAL_POSTGRES_SCHEMA', 'LOCAL_POSTGRES_ENABLED', 'PAYSTACK_SECRET_KEY',
+    'PAYSTACK_WEBHOOK_SECRET', 'STRIPE_SECRET_KEY', 'STRIPE_WEBHOOK_SECRET']
+    .filter(name => settings.has(name));
+  if (prohibited.length) failForSettings(prohibited);
+  if (environment.PUBLIC_SITE_URL) {
+    try {
+      assert(parseOrigin(environment.PUBLIC_SITE_URL) === parseOrigin(expectedFrontendOrigin));
+    } catch {
+      failForSettings(['PUBLIC_SITE_URL']);
+    }
+  }
+};
+
 const triggerAndWait = async ({ hook, apiKey, sha, expectedServiceId, expectedOwnerId, expectedOrigin,
+  expectedFrontendOrigin,
+  checkAgeRecipient = validateAgeRecipient,
   fetchImpl = fetch, sleep = delay, attempts = 90 }) => {
   if (!/^srv-[a-zA-Z0-9]+$/.test(expectedServiceId || '')
-    || !/^(?:tea|usr)-[a-zA-Z0-9]+$/.test(expectedOwnerId || '') || !expectedOrigin) {
-    throw new Error('An approved staging service, owner and origin are required.');
+    || !/^(?:tea|usr)-[a-zA-Z0-9]+$/.test(expectedOwnerId || '')
+    || !expectedOrigin || !expectedFrontendOrigin) {
+    throw new Error('An approved staging service, owner, API origin and frontend origin are required.');
   }
-  const origin = parseOrigin(expectedOrigin);
+  const origin = parseStagingOrigin(expectedOrigin);
+  const frontendOrigin = parseStagingOrigin(expectedFrontendOrigin);
+  if (origin === frontendOrigin) throw new Error('Staging API and frontend origins must be separate.');
   let url;
   try {
     url = new URL(hook);
@@ -40,8 +188,16 @@ const triggerAndWait = async ({ hook, apiKey, sha, expectedServiceId, expectedOw
   };
   const details = await readService(serviceUrl);
   if (!details || details.id !== expectedServiceId || details.ownerId !== expectedOwnerId
-    || details.name !== 'propinet-global-api-staging' || details.type !== 'web_service'
-    || details.serviceDetails?.url !== origin) {
+    || details.name !== expectedServiceName || details.type !== 'web_service'
+    || !/^https:\/\/github\.com\/Edmiston68\/propinet-global(?:\.git)?\/?$/i.test(details.repo || '')
+    || details.rootDir !== '' || details.serviceDetails?.runtime !== 'docker'
+    || details.branch !== expectedServiceBranch || details.autoDeploy === 'yes'
+    || details.autoDeployTrigger !== 'off' || details.serviceDetails?.url !== origin
+    || details.serviceDetails?.healthCheckPath !== '/api/ready'
+    || details.serviceDetails?.numInstances !== 1
+    || (details.serviceDetails?.autoscaling != null && details.serviceDetails.autoscaling.enabled !== false)
+    || details.serviceDetails?.disk?.mountPath !== '/app/data'
+    || details.serviceDetails?.disk?.sizeGB !== 1) {
     throw new Error('Staging isolation preflight failed; no deployment was triggered.');
   }
   const variables = await readService(`${serviceUrl}/env-vars?limit=100`);
@@ -55,16 +211,17 @@ const triggerAndWait = async ({ hook, apiKey, sha, expectedServiceId, expectedOw
     }
     settings.set(item.envVar.key, item.envVar.value);
   }
-  const required = {
-    NODE_ENV: 'production', DATABASE_BACKEND: 'sqlite', DATABASE_PATH: '/app/data/propinet.db',
-    REQUIRED_SQLITE_MOUNT_PATH: '/app/data', STAGING_BACKUP_ENABLED: 'true',
-    AUTHENTICATION_ENABLED: 'false', MARKETPLACE_ENABLED: 'false', ENQUIRIES_ENABLED: 'false',
-    PAYMENTS_ENABLED: 'false', PAYMENTS_COMPLIANCE_APPROVED: 'false',
-    PAYMENTS_VERIFICATION_TESTED: 'false', INVESTMENT_FEES_COMPLIANCE_APPROVED: 'false'
-  };
-  if (Object.entries(required).some(([name, value]) => settings.get(name) !== value)
-    || settings.has('DATABASE_URL')) {
-    throw new Error('Staging isolation preflight failed; no deployment was triggered.');
+  validateStagingEnvironment(settings, expectedOrigin, expectedFrontendOrigin);
+  const groups = await readService(`https://api.render.com/v1/env-groups?ownerId=${expectedOwnerId}&limit=100`);
+  if (!Array.isArray(groups) || groups.length >= 100 || groups.some(group =>
+    group?.ownerId !== expectedOwnerId || !Array.isArray(group.serviceLinks)
+    || group.serviceLinks.some(link => typeof link?.id !== 'string' || link.id === expectedServiceId))) {
+    throw new Error('Staging isolation preflight failed; linked or unverifiable environment groups are not permitted.');
+  }
+  try {
+    checkAgeRecipient(settings.get('BACKUP_AGE_RECIPIENT'));
+  } catch {
+    failForSettings(['BACKUP_AGE_RECIPIENT']);
   }
   url.searchParams.set('ref', sha);
   let response;
@@ -112,15 +269,15 @@ const triggerAndWait = async ({ hook, apiKey, sha, expectedServiceId, expectedOw
   throw new Error('Render deployment did not become live in time; check the dashboard.');
 };
 
-const triggerVerifyAndRollback = async ({ rollbackSha, verify = verifyReadyDeployment, ...options }) => {
+const triggerAndVerify = async ({ rollbackSha, verify = verifyReadyDeployment, ...options }) => {
   if (!/^[0-9a-f]{40}$/.test(rollbackSha || '') || rollbackSha === options.sha) {
     throw new Error('A different approved rollback SHA is required before deployment.');
   }
-  let candidate;
+  const candidate = await triggerAndWait(options);
   try {
-    candidate = await triggerAndWait(options);
     const verification = await verify({
       origin: options.expectedOrigin,
+      frontendOrigin: options.expectedFrontendOrigin,
       fetchImpl: options.fetchImpl,
       attempts: options.verificationAttempts,
       delayMs: options.verificationDelayMs,
@@ -128,44 +285,29 @@ const triggerVerifyAndRollback = async ({ rollbackSha, verify = verifyReadyDeplo
     });
     return { ...candidate, verified: true, restrictions: verification.restrictions };
   } catch (candidateError) {
-    if (!candidate) throw candidateError;
-    try {
-      const rollback = await triggerAndWait({ ...options, sha: rollbackSha });
-      const verification = await verify({
-        origin: options.expectedOrigin,
-        fetchImpl: options.fetchImpl,
-        attempts: options.verificationAttempts,
-        delayMs: options.verificationDelayMs,
-        sleep: options.sleep
-      });
-      throw new AggregateError(
-        [candidateError],
-        `Candidate verification failed; rolled back to ${rollbackSha} and verified the restored deployment.`
-      );
-    } catch (rollbackError) {
-      if (rollbackError instanceof AggregateError) throw rollbackError;
-      throw new AggregateError(
-        [candidateError, rollbackError],
-        'Candidate verification failed and rollback did not complete; stop and inspect Render immediately.'
-      );
-    }
+    throw new Error(
+      'Candidate verification failed; the candidate may remain live. No automatic rollback or redeployment was attempted; stop and inspect staging.',
+      { cause: candidateError }
+    );
   }
 };
 
 if (require.main === module) {
-  triggerVerifyAndRollback({
+  triggerAndVerify({
     hook: process.env.RENDER_STAGING_DEPLOY_HOOK_URL,
     apiKey: process.env.RENDER_STAGING_API_KEY,
     sha: process.env.EXPECTED_SHA,
     expectedServiceId: process.env.RENDER_STAGING_SERVICE_ID,
     expectedOwnerId: process.env.RENDER_STAGING_OWNER_ID,
     expectedOrigin: process.env.STAGING_API_ORIGIN,
+    expectedFrontendOrigin: process.env.STAGING_FRONTEND_ORIGIN,
     rollbackSha: process.env.ROLLBACK_SHA
   }).then(result => console.log(JSON.stringify({ event: 'staging_deployment_live', ...result })))
     .catch(error => {
       console.error(`Staging deployment failed: ${error.message}`);
+      if (error.cause instanceof Error) console.error(`Verification detail: ${error.cause.message}`);
       process.exitCode = 1;
     });
 }
 
-module.exports = { triggerAndWait, triggerVerifyAndRollback };
+module.exports = { triggerAndWait, triggerAndVerify, validateStagingEnvironment };

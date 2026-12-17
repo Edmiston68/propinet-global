@@ -75,6 +75,7 @@ test('Docker runtime source files can load authentication', t => {
   assert.match(dockerfile, /^CMD \["node", "server\.js"\]$/m);
   const copy = dockerfile.split('\n').find(line => line.startsWith('COPY --chown=node:node src/'));
   assert.ok(copy, 'Dockerfile must explicitly copy runtime source files');
+  assert.match(copy, /src\/staging-email-isolation\.js/);
   for (const source of copy.match(/src\/[\w.-]+\.js/g) || []) {
     fs.copyFileSync(path.join(root, source), path.join(directory, source));
   }

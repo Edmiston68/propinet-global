@@ -309,6 +309,11 @@ test('production requires configured notification providers and a deliverable ad
     { cwd: root, env: baseEnvironment, encoding: 'utf8' }
   );
   assert.equal(configured.status, 0, configured.stderr);
+  assert.equal(
+    Object.hasOwn(baseEnvironment, 'STAGING_EMAIL_PROVIDER_ISOLATION_APPROVED'),
+    false
+  );
+  assert.equal(baseEnvironment.STAGING_EMAIL_ONLY, undefined);
 });
 
 test('staging email-only mode requires closed customer gates and never sends SMS', () => {
@@ -316,6 +321,8 @@ test('staging email-only mode requires closed customer gates and never sends SMS
     PATH: process.env.PATH, NODE_ENV: 'production',
     ADMIN_EMAIL: 'admin@propinet.test', RESEND_API_KEY: 'synthetic-key',
     EMAIL_FROM: 'noreply@propinet.test', STAGING_EMAIL_ONLY: 'true',
+    STAGING_EMAIL_ALLOWLIST: 'admin@propinet.test',
+    STAGING_EMAIL_PROVIDER_ISOLATION_APPROVED: 'true',
     AUTHENTICATION_ENABLED: 'false', MARKETPLACE_ENABLED: 'false',
     ENQUIRIES_ENABLED: 'false', PAYMENTS_ENABLED: 'false'
   };
@@ -333,17 +340,92 @@ test('staging email-only mode requires closed customer gates and never sends SMS
     assert.equal(result.status, 0, result.stderr);
   }
   for (const name of ['AUTHENTICATION_ENABLED', 'MARKETPLACE_ENABLED', 'ENQUIRIES_ENABLED', 'PAYMENTS_ENABLED']) {
-    const result = spawnSync(process.execPath, ['-e', "require('./src/notifications')"], {
-      cwd: process.cwd(), env: { ...env, [name]: 'true' }, encoding: 'utf8'
-    });
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /features explicitly disabled/);
+    for (const value of ['true', undefined]) {
+      const testEnv = { ...env };
+      if (value === undefined) delete testEnv[name];
+      else testEnv[name] = value;
+      const result = spawnSync(process.execPath, ['-e', "require('./src/notifications')"], {
+        cwd: process.cwd(), env: testEnv, encoding: 'utf8'
+      });
+      assert.notEqual(result.status, 0, `${name}=${value} must be rejected`);
+      assert.match(result.stderr, /features explicitly disabled/);
+    }
   }
   const missingEmail = spawnSync(process.execPath, ['-e', "require('./src/notifications')"], {
     cwd: process.cwd(), env: { ...env, RESEND_API_KEY: '' }, encoding: 'utf8'
   });
   assert.notEqual(missingEmail.status, 0);
   assert.match(missingEmail.stderr, /RESEND_API_KEY and EMAIL_FROM/);
+  const missingIsolationApproval = spawnSync(
+    process.execPath,
+    ['-e', "require('./src/notifications')"],
+    {
+      cwd: process.cwd(),
+      env: { ...env, STAGING_EMAIL_PROVIDER_ISOLATION_APPROVED: '' },
+      encoding: 'utf8'
+    }
+  );
+  assert.notEqual(missingIsolationApproval.status, 0);
+  assert.match(missingIsolationApproval.stderr, /STAGING_EMAIL_PROVIDER_ISOLATION_APPROVED=true/);
+  const missingAllowlist = spawnSync(
+    process.execPath,
+    ['-e', "require('./src/notifications')"],
+    {
+      cwd: process.cwd(),
+      env: { ...env, STAGING_EMAIL_ALLOWLIST: '' },
+      encoding: 'utf8'
+    }
+  );
+  assert.notEqual(missingAllowlist.status, 0);
+  assert.match(missingAllowlist.stderr, /STAGING_EMAIL_ALLOWLIST/);
+  const multipleRecipients = spawnSync(
+    process.execPath,
+    ['-e', "require('./src/notifications')"],
+    {
+      cwd: process.cwd(),
+      env: { ...env, STAGING_EMAIL_ALLOWLIST: 'admin@propinet.test,other@propinet.test' },
+      encoding: 'utf8'
+    }
+  );
+  assert.notEqual(multipleRecipients.status, 0);
+  assert.match(multipleRecipients.stderr, /STAGING_EMAIL_ALLOWLIST/);
+});
+
+test('staging email-only mode sends only to exact allowlisted recipients', async () => {
+  const previous = new Map(
+    ['STAGING_EMAIL_ONLY', 'STAGING_EMAIL_PROVIDER_ISOLATION_APPROVED',
+      'STAGING_EMAIL_ALLOWLIST', 'AUTHENTICATION_ENABLED', 'MARKETPLACE_ENABLED',
+      'ENQUIRIES_ENABLED', 'PAYMENTS_ENABLED']
+      .map(name => [name, process.env[name]])
+  );
+  configureEmail();
+  process.env.STAGING_EMAIL_ONLY = 'true';
+  process.env.STAGING_EMAIL_PROVIDER_ISOLATION_APPROVED = 'true';
+  process.env.STAGING_EMAIL_ALLOWLIST = 'operator@example.test';
+  process.env.AUTHENTICATION_ENABLED = 'false';
+  process.env.MARKETPLACE_ENABLED = 'false';
+  process.env.ENQUIRIES_ENABLED = 'false';
+  process.env.PAYMENTS_ENABLED = 'false';
+  let calls = 0;
+  global.fetch = async () => { calls += 1; return { ok: true, status: 200 }; };
+  try {
+    const sent = await notifications.sendUserEmailNotification({
+      email: 'OPERATOR@example.test', subject: 'test', text: 'test'
+    });
+    const blocked = await notifications.sendUserEmailNotification({
+      email: 'customer@example.test', subject: 'test', text: 'test'
+    });
+    assert.deepEqual(sent, { channel: 'email', status: 'sent' });
+    assert.deepEqual(blocked, {
+      channel: 'email', status: 'skipped', reason: 'recipient_not_allowed'
+    });
+    assert.equal(calls, 1);
+  } finally {
+    for (const [name, value] of previous) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
 });
 
 test('deployment markers enforce production notification requirements', () => {

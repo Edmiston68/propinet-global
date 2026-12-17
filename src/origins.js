@@ -1,5 +1,17 @@
 const net = require('node:net');
 
+const assertNotProductionStagingOrigin = origin => {
+  const hostname = new URL(origin).hostname.replace(/\.$/, '');
+  if ([
+    'propinetglobal.com',
+    'www.propinetglobal.com',
+    'api.propinetglobal.com',
+    'propinetglobalcom.netlify.app'
+  ].includes(hostname)) {
+    throw new Error('Staging origins must not use a production API hostname or frontend hostname.');
+  }
+};
+
 const isLoopbackOriginHost = (hostname) => {
   const host = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
   if (host === 'localhost' || host.endsWith('.localhost')) return true;
@@ -43,4 +55,4 @@ const parseAllowedOrigins = (value, { port = 3000, production = false } = {}) =>
   return new Set(origins);
 };
 
-module.exports = { parseAllowedOrigins };
+module.exports = { parseAllowedOrigins, assertNotProductionStagingOrigin };

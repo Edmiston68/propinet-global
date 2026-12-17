@@ -30,6 +30,9 @@ test('other load failures point to a clean install', () => {
 test('preflight reports a missing module without throwing', () => {
   const empty = fs.mkdtempSync(path.join(os.tmpdir(), 'propinet-no-sqlite-'));
   try {
+    const moduleDir = path.join(empty, 'node_modules', 'better-sqlite3');
+    fs.mkdirSync(moduleDir, { recursive: true });
+    fs.writeFileSync(path.join(moduleDir, 'package.json'), '{"exports":"./missing.js"}');
     assert.match(checkNativeModule(empty), /failed to load/);
   } finally {
     fs.rmSync(empty, { recursive: true, force: true });

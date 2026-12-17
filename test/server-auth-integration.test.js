@@ -89,6 +89,7 @@ const createShutdownHarness = async ({ stalledInitialization = false, listenerFa
       ? new Promise(() => {})
       : Promise.resolve(database),
     databaseEnvironment: {},
+    stagingBackupSettings: null,
     db: { close: () => events.push('sync-close') },
     asyncHandler: { waitForIdle: async () => {} },
     createAuth: () => ({}),

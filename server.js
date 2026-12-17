@@ -2,9 +2,12 @@ require('dotenv').config();
 const {
   isProductionEnvironment,
   parseTrustProxySetting,
-  validateJwtSecretEnvironment
+  validateJwtSecretEnvironment,
+  validateAgeRecipient
 } = require('./src/runtime-environment');
-const { parseAllowedOrigins } = require('./src/origins');
+const { assertBackupTransferApproved } = require('./src/backup-transfer-approval');
+const { parseStagingEmailAllowlist, normalizeEmail } = require('./src/staging-email-isolation');
+const { parseAllowedOrigins, assertNotProductionStagingOrigin } = require('./src/origins');
 const { createLaunchFeatureGate, getLaunchFeatures } = require('./src/launch-features');
 const createAsyncDatabase = require('./src/async-database');
 const port = Number(process.env.PORT || 3000);
@@ -15,6 +18,9 @@ const allowedOrigins = parseAllowedOrigins(process.env.CORS_ORIGIN, {
   port,
   production: productionEnvironment
 });
+if (process.env.STAGING_BACKUP_ENABLED === 'true' || String(process.env.STAGING_EMAIL_ONLY || '').trim() === 'true') {
+  for (const origin of allowedOrigins) assertNotProductionStagingOrigin(origin);
+}
 const express = require('express');
 const cors = require('cors');
 const morgan = require('morgan');
@@ -38,6 +44,58 @@ if (productionEnvironment || process.env.DATABASE_BACKEND) {
   createAsyncDatabase.resolveDatabaseConfig(databaseEnvironment);
 }
 require('./src/sqlite-mount-check').validateSqliteMount(process.env);
+const validateStagingBackupSettings = () => {
+  const enabled = process.env.STAGING_BACKUP_ENABLED;
+  if (!enabled || enabled === 'false') return null;
+  if (enabled !== 'true' || process.env.DATABASE_BACKEND !== 'sqlite' || !process.env.DATABASE_PATH) {
+    throw new Error('Staging backup requires explicit SQLite configuration.');
+  }
+  try {
+    assertBackupTransferApproved(process.env);
+  } catch {
+    throw new Error('Staging backup requires explicit approval for the immediate encrypted R2 write.');
+  }
+  const recipient = process.env.BACKUP_AGE_RECIPIENT;
+  const alertCommand = process.env.BACKUP_ALERT_COMMAND;
+  if (!recipient || !/^age1\S+$/.test(recipient) || !alertCommand || !path.isAbsolute(alertCommand)) {
+    throw new Error('Staging backup requires an age public recipient and an absolute alert adapter path.');
+  }
+  if (String(process.env.STAGING_EMAIL_ONLY || '').trim() === 'true'
+    && alertCommand !== path.join(__dirname, 'scripts', 'backup-alert.js')) {
+    throw new Error('Staging email-only backups require the bundled recovery alert adapter.');
+  }
+  if (alertCommand === path.join(__dirname, 'scripts', 'backup-alert.js')
+    && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(process.env.BACKUP_ALERT_EMAIL || '').trim())) {
+    throw new Error('Staging backup requires a valid recovery alert email.');
+  }
+  if (alertCommand === path.join(__dirname, 'scripts', 'backup-alert.js')
+    && String(process.env.STAGING_EMAIL_ONLY || '').trim() === 'true'
+    && !parseStagingEmailAllowlist(process.env.STAGING_EMAIL_ALLOWLIST)
+      .has(normalizeEmail(process.env.BACKUP_ALERT_EMAIL))) {
+    throw new Error('Staging backup recovery alert email must be in STAGING_EMAIL_ALLOWLIST.');
+  }
+  require('node:fs').accessSync(alertCommand, require('node:fs').constants.X_OK);
+  validateAgeRecipient(recipient);
+  require('./scripts/transfer-r2-backup').createAdapter();
+  return { recipient, alertCommand };
+};
+const stagingBackupSettings = validateStagingBackupSettings();
+const stagingBackupPaths = ({ alertCommand }) => {
+  const dataDirectory = require('node:fs').realpathSync(path.dirname(process.env.DATABASE_PATH));
+  const backupDirectory = path.join(dataDirectory, 'backups');
+  if (alertCommand === path.join(__dirname, 'scripts', 'backup-alert.js')
+    && process.env.BACKUP_ALERT_STATE_DIR !== backupDirectory) {
+    throw new Error('BACKUP_ALERT_STATE_DIR must match the private staging backup directory.');
+  }
+  if (process.env.BACKUP_DIR && (!path.isAbsolute(process.env.BACKUP_DIR)
+    || path.resolve(process.env.BACKUP_DIR) !== backupDirectory)) {
+    throw new Error('BACKUP_DIR must match the staging SQLite backup directory.');
+  }
+  return { backupDirectory, exportDirectory: path.join(dataDirectory, 'encrypted-backups') };
+};
+if (stagingBackupSettings && require('node:fs').existsSync(path.dirname(process.env.DATABASE_PATH))) {
+  stagingBackupPaths(stagingBackupSettings);
+}
 const db = require('./src/db');
 const businessRouter = require('./src/business');
 const monetizationRouter = require('./src/monetization');
@@ -767,42 +825,10 @@ let shutdownStarted = false;
 let synchronousDatabaseClosed = false;
 let backupScheduler;
 const stagingBackupConfiguration = () => {
-  const enabled = process.env.STAGING_BACKUP_ENABLED;
-  if (!enabled || enabled === 'false') return null;
-  if (enabled !== 'true' || process.env.DATABASE_BACKEND !== 'sqlite' || !process.env.DATABASE_PATH) {
-    throw new Error('Staging backup requires explicit SQLite configuration.');
-  }
-  const recipient = process.env.BACKUP_AGE_RECIPIENT;
-  const alertCommand = process.env.BACKUP_ALERT_COMMAND;
-  if (!recipient || !/^age1\S+$/.test(recipient) || !alertCommand || !path.isAbsolute(alertCommand)) {
-    throw new Error('Staging backup requires an age public recipient and an absolute alert adapter path.');
-  }
-  if (alertCommand === path.join(__dirname, 'scripts', 'backup-alert.js')
-    && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(process.env.BACKUP_ALERT_EMAIL || '').trim())) {
-    throw new Error('Staging backup requires a valid recovery alert email.');
-  }
-  require('node:fs').accessSync(alertCommand, require('node:fs').constants.X_OK);
-  const ageCheck = require('node:child_process').spawnSync('age', ['-r', recipient], {
-    input: Buffer.alloc(0),
-    timeout: 10000,
-    maxBuffer: 4096
-  });
-  if (ageCheck.error || ageCheck.status !== 0) {
-    throw new Error('Staging backup requires a working age executable and valid public recipient.');
-  }
-  require('./scripts/transfer-r2-backup').createAdapter();
+  if (!stagingBackupSettings) return null;
+  const { recipient, alertCommand } = stagingBackupSettings;
   const fs = require('node:fs');
-  const dataDirectory = fs.realpathSync(path.dirname(process.env.DATABASE_PATH));
-  const backupDirectory = path.join(dataDirectory, 'backups');
-  if (alertCommand === path.join(__dirname, 'scripts', 'backup-alert.js')
-    && process.env.BACKUP_ALERT_STATE_DIR !== backupDirectory) {
-    throw new Error('BACKUP_ALERT_STATE_DIR must match the private staging backup directory.');
-  }
-  if (process.env.BACKUP_DIR && (!path.isAbsolute(process.env.BACKUP_DIR)
-    || path.resolve(process.env.BACKUP_DIR) !== backupDirectory)) {
-    throw new Error('BACKUP_DIR must match the staging SQLite backup directory.');
-  }
-  const exportDirectory = path.join(dataDirectory, 'encrypted-backups');
+  const { backupDirectory, exportDirectory } = stagingBackupPaths(stagingBackupSettings);
   for (const directory of [backupDirectory, exportDirectory]) {
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
     const stat = fs.lstatSync(directory);

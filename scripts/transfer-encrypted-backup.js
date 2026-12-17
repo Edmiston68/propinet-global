@@ -6,9 +6,13 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { sha256 } = require('./backup-sqlite');
 const { assertAgeHeader } = require('./export-sqlite');
+const { assertBackupTransferApproved } = require('../src/backup-transfer-approval');
 
-const runAdapter = (command, args) => new Promise((resolve, reject) => {
-  const child = spawn(command, args, { stdio: 'ignore', shell: false });
+const runAdapter = (command, args, environment = process.env) => new Promise((resolve, reject) => {
+  if (args[0] === 'upload') assertBackupTransferApproved(environment);
+  const child = spawn(command, args, {
+    stdio: 'ignore', shell: false, env: { ...process.env, ...environment }
+  });
   const timer = setTimeout(() => child.kill('SIGKILL'), 120000);
   child.once('error', error => {
     clearTimeout(timer);
@@ -25,7 +29,8 @@ const runAdapter = (command, args) => new Promise((resolve, reject) => {
   });
 });
 
-const transferEncrypted = async ({ file, command, expectedChecksum }) => {
+const transferEncrypted = async ({ file, command, expectedChecksum, environment = process.env }) => {
+  assertBackupTransferApproved(environment);
   if (!file || !command || !path.isAbsolute(command) || !/^[a-fA-F0-9]{64}$/.test(expectedChecksum || '')) {
     throw new Error('Encrypted file, absolute adapter path and SHA-256 are required.');
   }
@@ -39,8 +44,8 @@ const transferEncrypted = async ({ file, command, expectedChecksum }) => {
   fs.chmodSync(directory, 0o700);
   const downloaded = path.join(directory, 'download.age');
   try {
-    await runAdapter(command, ['upload', source, key]);
-    await runAdapter(command, ['download', key, downloaded]);
+    await runAdapter(command, ['upload', source, key], environment);
+    await runAdapter(command, ['download', key, downloaded], environment);
     const retrieved = fs.lstatSync(downloaded);
     if (!retrieved.isFile() || retrieved.isSymbolicLink() || await sha256(downloaded) !== expectedChecksum.toLowerCase()) {
       throw new Error('Downloaded encrypted backup checksum does not match.');

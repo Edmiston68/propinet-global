@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 
+const { assertNotProductionStagingOrigin } = require('../src/origins');
+
 const parseOrigin = value => {
   let url;
   try {
@@ -12,6 +14,12 @@ const parseOrigin = value => {
     throw new Error('Staging API origin must be an exact HTTPS origin without credentials, path, query or fragment.');
   }
   return url.origin;
+};
+
+const parseStagingOrigin = value => {
+  const origin = parseOrigin(value);
+  assertNotProductionStagingOrigin(origin);
+  return origin;
 };
 
 const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
@@ -32,28 +40,85 @@ const requestJson = async (fetchImpl, origin, pathname, options = {}) => {
   return { response, body };
 };
 
-const verifyReadyDeployment = async ({ origin, fetchImpl = fetch, attempts = 30, delayMs = 10000, sleep = delay }) => {
-  const checkedOrigin = parseOrigin(origin);
+const requestText = async (fetchImpl, origin, pathname) => {
+  const response = await fetchImpl(`${origin}${pathname}`, {
+    redirect: 'error',
+    signal: AbortSignal.timeout(10000)
+  });
+  if (!response.ok) throw new Error(`${pathname} did not return a successful response.`);
+  return { response, body: await response.text() };
+};
+
+const verifyBrowserPreflight = async (fetchImpl, origin, frontendOrigin) => {
+  const response = await fetchImpl(`${origin}/api/health`, {
+    method: 'OPTIONS',
+    headers: {
+      origin: frontendOrigin,
+      'access-control-request-method': 'POST',
+      'access-control-request-headers': 'authorization,content-type'
+    },
+    redirect: 'error',
+    signal: AbortSignal.timeout(10000)
+  });
+  const values = name => new Set(
+    (response.headers.get(name) || '').split(',').map(value => value.trim().toLowerCase())
+  );
+  const methods = values('access-control-allow-methods');
+  const headers = values('access-control-allow-headers');
+  if (!response.ok
+    || response.headers.get('access-control-allow-origin') !== frontendOrigin
+    || !['get', 'post', 'put', 'patch', 'delete'].every(method => methods.has(method))
+    || !['authorization', 'content-type'].every(header => headers.has(header))) {
+    throw new Error('API CORS preflight does not allow the staging frontend browser requests.');
+  }
+};
+
+const verifyReadyDeployment = async ({
+  origin,
+  frontendOrigin,
+  fetchImpl = fetch,
+  attempts = 30,
+  delayMs = 10000,
+  sleep = delay
+}) => {
+  const checkedOrigin = parseStagingOrigin(origin);
+  const checkedFrontendOrigin = parseStagingOrigin(frontendOrigin);
+  if (checkedOrigin === checkedFrontendOrigin) {
+    throw new Error('Staging API and frontend origins must be separate.');
+  }
   if (!Number.isSafeInteger(attempts) || attempts < 1 || !Number.isSafeInteger(delayMs) || delayMs < 0) {
     throw new Error('Positive attempts and a nonnegative delay are required.');
   }
   let lastError;
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     try {
-      const health = await requestJson(fetchImpl, checkedOrigin, '/api/health');
+      const frontendConfig = await requestText(fetchImpl, checkedFrontendOrigin, '/api-config.js');
+      const expectedConfig = `window.PROPINET_API_BASE_URL = ${JSON.stringify(checkedOrigin)};\n`;
+      if (frontendConfig.body !== expectedConfig) {
+        throw new Error('/api-config.js does not target the approved staging API origin.');
+      }
+      const health = await requestJson(fetchImpl, checkedOrigin, '/api/health', {
+        headers: { origin: checkedFrontendOrigin }
+      });
       if (health.response.status !== 200 || health.body.ok !== true
         || health.body.service !== 'propinet-global-api') {
         throw new Error('/api/health did not report the expected service.');
+      }
+      if (health.response.headers.get('access-control-allow-origin') !== checkedFrontendOrigin) {
+        throw new Error('/api/health did not allow the approved staging frontend origin.');
       }
       const ready = await requestJson(fetchImpl, checkedOrigin, '/api/ready');
       if (ready.response.status !== 200 || ready.body.ok !== true || ready.body.status !== 'ready') {
         throw new Error('/api/ready is not ready.');
       }
+      const restrictions = await verifyRestrictions(fetchImpl, checkedOrigin);
+      await verifyBrowserPreflight(fetchImpl, checkedOrigin, checkedFrontendOrigin);
       return {
         origin: checkedOrigin,
+        frontendOrigin: checkedFrontendOrigin,
         health: health.body,
         ready: ready.body,
-        restrictions: await verifyRestrictions(fetchImpl, checkedOrigin)
+        restrictions
       };
     } catch (error) {
       lastError = error;
@@ -113,13 +178,17 @@ const parseArguments = args => {
   const options = {};
   for (let index = 0; index < args.length; index += 1) {
     const name = args[index];
-    if (!['--origin'].includes(name) || options[name] || !args[index + 1] || args[index + 1].startsWith('--')) {
+    if (!['--origin', '--frontend-origin'].includes(name) || options[name] || !args[index + 1] || args[index + 1].startsWith('--')) {
       throw new Error(`Invalid option: ${name}`);
     }
     options[name] = args[++index];
   }
-  if (!options['--origin']) throw new Error('Usage: verify-staging-deployment.js --origin <https-origin>');
-  return { origin: options['--origin'] };
+  if (!options['--origin'] || !options['--frontend-origin']) {
+    throw new Error(
+      'Usage: verify-staging-deployment.js --origin <https-origin> --frontend-origin <https-origin>'
+    );
+  }
+  return { origin: options['--origin'], frontendOrigin: options['--frontend-origin'] };
 };
 
 const main = async () => {
@@ -127,6 +196,7 @@ const main = async () => {
   console.log(JSON.stringify({
     event: 'staging_deployment_verified',
     origin: result.origin,
+    frontendOrigin: result.frontendOrigin,
     ready: true,
     restrictions: result.restrictions
   }));
@@ -139,4 +209,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { parseOrigin, verifyReadyDeployment };
+module.exports = { parseOrigin, parseStagingOrigin, verifyReadyDeployment };

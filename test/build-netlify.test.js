@@ -64,11 +64,18 @@ test('Netlify build writes the API origin into the project dist directory', (t) 
     fs.readFileSync(path.join(output, 'api-config.js'), 'utf8'),
     'window.PROPINET_API_BASE_URL = "https://api.propinet.example";\n'
   );
-  assert.equal(
-    fs.readFileSync(path.join(output, 'phone-data.js'), 'utf8'),
-    fs.readFileSync(path.join(root, 'phone-data.js'), 'utf8')
-  );
-  assert.match(fs.readFileSync(path.join(output, 'index.html'), 'utf8'), /id="countryFilter"/);
+  for (const file of frontendFiles) {
+    assert.deepEqual(
+      fs.readFileSync(path.join(output, file)),
+      fs.readFileSync(path.join(root, file)),
+      `${file} must be included unchanged`
+    );
+  }
+  const html = fs.readFileSync(path.join(output, 'index.html'), 'utf8');
+  assert.match(html, /id="countryFilter"/);
+  for (const file of ['api-config.js', 'currency-data.js', 'phone-data.js', 'app.js', 'styles.css']) {
+    assert.ok(html.includes(`"${file}"`), `${file} must be referenced by the frontend`);
+  }
 
   fs.writeFileSync(path.join(output, 'keep.txt'), 'existing output');
   const invalid = runBuild(projectRoot, 'dist', {

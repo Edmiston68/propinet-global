@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       rollback_sha:
-        description: Full 40-character approved prior release commit SHA
+        description: Full 40-character approved prior release SHA (reference only; no automatic rollback)
         required: true
         type: string
       confirmation:
@@ -56,9 +56,13 @@ jobs:
           service = blueprint.fetch('services').fetch(0)
           environment = service.fetch('envVars').to_h { |entry| [entry.fetch('key'), entry] }
           abort 'Staging previews must be disabled' unless previews.fetch('generation') == 'off'
+          abort 'Staging service name is invalid' unless service.fetch('name') == 'propinet-global-staging-1208'
           abort 'Staging service branch is invalid' unless service.fetch('branch') == 'release/staging-2026-12-01'
           abort 'Staging auto-deploy must remain off' unless service.fetch('autoDeployTrigger') == 'off'
           abort 'Staging must use one instance' unless service.fetch('numInstances') == 1
+          abort 'Staging health check is invalid' unless service.fetch('healthCheckPath') == '/api/ready'
+          abort 'Staging disk is invalid' unless service.fetch('disk').fetch('mountPath') == '/app/data' \
+            && service.fetch('disk').fetch('sizeGB') == 1
           abort 'Staging must use SQLite' unless environment.fetch('DATABASE_BACKEND').fetch('value') == 'sqlite'
           %w[
             AUTHENTICATION_ENABLED
@@ -96,17 +100,25 @@ jobs:
           RENDER_STAGING_SERVICE_ID: ${{ vars.RENDER_STAGING_SERVICE_ID }}
           RENDER_STAGING_OWNER_ID: ${{ vars.RENDER_STAGING_OWNER_ID }}
           STAGING_API_ORIGIN: ${{ vars.STAGING_API_ORIGIN }}
+          STAGING_FRONTEND_ORIGIN: ${{ vars.STAGING_FRONTEND_ORIGIN }}
         run: |
           test -n "$RENDER_STAGING_DEPLOY_HOOK_URL"
           test -n "$RENDER_STAGING_API_KEY"
           test -n "$RENDER_STAGING_SERVICE_ID"
           test -n "$RENDER_STAGING_OWNER_ID"
           node -e "require('./scripts/verify-staging-deployment').parseOrigin(process.env.STAGING_API_ORIGIN)"
-      - name: Deploy, verify and roll back on failure
+          node -e "require('./scripts/verify-staging-deployment').parseOrigin(process.env.STAGING_FRONTEND_ORIGIN)"
+      - name: Install encryption validation tool
+        run: |
+          sudo -A apt-get update
+          sudo -A apt-get install -y age
+          age --version
+      - name: Deploy and verify; stop on failure
         env:
           RENDER_STAGING_DEPLOY_HOOK_URL: ${{ secrets.RENDER_STAGING_DEPLOY_HOOK_URL }}
           RENDER_STAGING_API_KEY: ${{ secrets.RENDER_STAGING_API_KEY }}
           RENDER_STAGING_SERVICE_ID: ${{ vars.RENDER_STAGING_SERVICE_ID }}
           RENDER_STAGING_OWNER_ID: ${{ vars.RENDER_STAGING_OWNER_ID }}
           STAGING_API_ORIGIN: ${{ vars.STAGING_API_ORIGIN }}
+          STAGING_FRONTEND_ORIGIN: ${{ vars.STAGING_FRONTEND_ORIGIN }}
         run: node scripts/trigger-staging-deployment.js

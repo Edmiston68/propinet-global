@@ -5,14 +5,24 @@ const { acquireBackupJobLock, createBackup } = require('./backup-sqlite');
 const { exportBackup } = require('./export-sqlite');
 const { transferEncrypted } = require('./transfer-encrypted-backup');
 const { writeReceipt } = require('./backup-retention');
+const { assertBackupTransferApproved } = require('../src/backup-transfer-approval');
 
-const runBackup = async ({ source, destDir, exportDir, recipient, pauseWrites = false, transferCommand }) => {
+const runBackup = async ({
+  source,
+  destDir,
+  exportDir,
+  recipient,
+  pauseWrites = false,
+  transferCommand,
+  environment = process.env
+}) => {
   if (!source || !destDir || !exportDir || !recipient) {
     throw new Error('source, dest-dir, export-dir and recipient are required.');
   }
   if (typeof recipient !== 'string' || !recipient.startsWith('age1') || /\s/.test(recipient)) {
     throw new Error('An age public recipient is required.');
   }
+  if (transferCommand) assertBackupTransferApproved(environment);
   const directory = fs.realpathSync(destDir);
   const outputDirectory = fs.realpathSync(exportDir);
   const release = acquireBackupJobLock(directory);
@@ -25,7 +35,7 @@ const runBackup = async ({ source, destDir, exportDir, recipient, pauseWrites = 
       throw new Error('Backup changed between snapshot creation and encrypted export; inspect retained files.');
     }
     const transfer = transferCommand
-      ? await transferEncrypted({ file: encrypted.path, command: transferCommand, expectedChecksum: encrypted.checksum })
+      ? await transferEncrypted({ file: encrypted.path, command: transferCommand, expectedChecksum: encrypted.checksum, environment })
       : null;
     const receipt = writeReceipt({ backup, encrypted, transfer, snapshotStartedAt });
     return { backup, encrypted, transfer, snapshotStartedAt, receipt };

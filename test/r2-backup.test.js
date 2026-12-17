@@ -12,6 +12,7 @@ const { createAdapter, isTransient } = require('../scripts/transfer-r2-backup');
 const { runBackup } = require('../scripts/run-sqlite-backup');
 
 const config = {
+  STAGING_BACKUP_R2_WRITE_APPROVED: 'true',
   R2_ENDPOINT: `https://${'a'.repeat(32)}.r2.cloudflarestorage.com`,
   R2_BUCKET_NAME: 'synthetic-bucket',
   R2_BACKUP_PREFIX: 'staging/encrypted',
@@ -81,9 +82,19 @@ test('R2 adapter conditionally uploads and verifies a downloaded encrypted backu
 });
 
 test('R2 adapter rejects missing or unsafe configuration and invalid object keys', async () => {
-  for (const field of Object.keys(config)) {
+  for (const field of [
+    'R2_ENDPOINT',
+    'R2_BUCKET_NAME',
+    'R2_BACKUP_PREFIX',
+    'R2_ACCESS_KEY_ID',
+    'R2_SECRET_ACCESS_KEY'
+  ]) {
     assert.throws(() => createAdapter({ ...config, [field]: '' }, mockStorage()), /required/);
   }
+  assert.throws(
+    () => createAdapter({ ...config, STAGING_BACKUP_R2_WRITE_APPROVED: 'false' }, mockStorage()),
+    /STAGING_BACKUP_R2_WRITE_APPROVED=true/
+  );
   for (const field of ['R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY']) {
     for (const value of ['   ', ` ${config[field]}`, `${config[field]}\n`, 'placeholder',
       'replace-with-secret', 'your_access_key', '<secret>', 'aaaaaaaa']) {
@@ -94,9 +105,46 @@ test('R2 adapter rejects missing or unsafe configuration and invalid object keys
     assert.throws(() => createAdapter({ ...config, R2_ENDPOINT: endpoint }, mockStorage()), /endpoint/);
   }
   assert.throws(() => createAdapter({ ...config, R2_BACKUP_PREFIX: '../other' }, mockStorage()), /prefix/);
+  assert.throws(
+    () => createAdapter({ ...config, R2_BACKUP_PREFIX: 'production/propinet' }, mockStorage()),
+    /staging backup prefix/
+  );
   const client = mockStorage();
   const adapter = createAdapter(config, client);
   await assert.rejects(adapter.download('../other', '/unused'), /object key/);
+  assert.equal(client.calls.length, 0);
+});
+
+test('R2 adapter blocks standalone upload and download without explicit approval', async t => {
+  const dir = fixture(t);
+  const source = path.join(dir, 'source.age');
+  fs.writeFileSync(source, ciphertext);
+  assert.throws(
+    () => createAdapter({ ...config, STAGING_BACKUP_R2_WRITE_APPROVED: '' }, mockStorage()),
+    /STAGING_BACKUP_R2_WRITE_APPROVED=true/
+  );
+  for (const args of [
+    ['upload', source, key],
+    ['download', key, path.join(dir, 'download.age')]
+  ]) {
+    const result = spawnSync(process.execPath, [
+      path.resolve(__dirname, '../scripts/transfer-r2-backup.js'),
+      ...args
+    ], {
+      env: { ...config, STAGING_BACKUP_R2_WRITE_APPROVED: '' },
+      encoding: 'utf8'
+    });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /transfer failed/);
+  }
+});
+
+test('R2 adapter refuses uploads if approval is revoked after initialization', async () => {
+  const environment = { ...config };
+  const client = mockStorage();
+  const adapter = createAdapter(environment, client);
+  environment.STAGING_BACKUP_R2_WRITE_APPROVED = 'false';
+  await assert.rejects(adapter.upload('/unused', key), /STAGING_BACKUP_R2_WRITE_APPROVED=true/);
   assert.equal(client.calls.length, 0);
 });
 
@@ -215,7 +263,14 @@ const client = { async send(command) {
 const [action, ...args] = process.argv.slice(2);
 createAdapter(config, client)[action](...args).catch(() => { process.exitCode = 1; });
 `, { mode: 0o700 });
-  const options = { source: database, destDir: backupDir, exportDir, recipient, transferCommand: adapterPath };
+  const options = {
+    source: database,
+    destDir: backupDir,
+    exportDir,
+    recipient,
+    transferCommand: adapterPath,
+    environment: config
+  };
   const result = await runBackup(options);
   const remote = JSON.parse(fs.readFileSync(path.join(remoteDir, result.transfer.key), 'utf8'));
   assert.equal(digest(Buffer.from(remote.data, 'base64')), result.encrypted.checksum);

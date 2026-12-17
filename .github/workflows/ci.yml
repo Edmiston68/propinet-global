@@ -70,6 +70,8 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           cache: npm
+      - name: Scan the release index for database artifacts and staged secrets
+        run: node scripts/check-sqlite-index.js --all-secrets
       - name: Install encryption test tools
         run: |
           sudo -A apt-get update

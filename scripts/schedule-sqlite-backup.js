@@ -4,6 +4,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const { recordStatus } = require('./sqlite-backup-status');
+const { assertBackupTransferApproved } = require('../src/backup-transfer-approval');
 const minimumBackupReserveBytes = 256 * 1024 * 1024;
 
 const assertBackupCapacity = (source, minimumReserveBytes = minimumBackupReserveBytes) => {
@@ -37,6 +38,7 @@ const assertBackupCapacity = (source, minimumReserveBytes = minimumBackupReserve
 };
 
 const supervisedBackup = (options, timeoutMs) => new Promise((resolve, reject) => {
+  if (options.transferCommand) assertBackupTransferApproved(process.env);
   const args = [
     path.join(__dirname, 'run-sqlite-backup.js'),
     '--source', options.source, '--dest-dir', options.destDir,
@@ -156,6 +158,7 @@ const runCycle = async (options, alertCommand, shouldStop = () => false, timeout
 };
 
 const startScheduler = ({ options, intervalSeconds, alertCommand, statusFile, onFatal }) => {
+  if (options.transferCommand) assertBackupTransferApproved(process.env);
   if (!Number.isSafeInteger(intervalSeconds) || intervalSeconds < 60 || intervalSeconds > 2147483) {
     throw new Error('Interval must be an integer between 60 and 2147483 seconds.');
   }

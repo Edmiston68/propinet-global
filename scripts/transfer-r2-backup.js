@@ -5,6 +5,7 @@ const { pipeline } = require('node:stream/promises');
 const { S3Client, PutObjectCommand, GetObjectCommand } = require('@aws-sdk/client-s3');
 const { sha256 } = require('./backup-sqlite');
 const { assertAgeHeader } = require('./export-sqlite');
+const { assertBackupTransferApproved } = require('../src/backup-transfer-approval');
 
 const isTransient = error => (
   ['AbortError', 'TimeoutError', 'RequestTimeout', 'NetworkingError', 'ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN'].includes(error?.name)
@@ -13,6 +14,7 @@ const isTransient = error => (
 );
 
 const configuration = env => {
+  assertBackupTransferApproved(env);
   const { R2_ENDPOINT: endpoint, R2_BUCKET_NAME: bucket, R2_BACKUP_PREFIX: prefix,
     R2_ACCESS_KEY_ID: accessKeyId, R2_SECRET_ACCESS_KEY: secretAccessKey } = env;
   if (!endpoint || !bucket || !prefix || !accessKeyId || !secretAccessKey) {
@@ -31,8 +33,9 @@ const configuration = env => {
   }
   if (!/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(bucket)
     || !/^[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*$/.test(prefix)
+    || prefix.split('/')[0] !== 'staging'
     || Buffer.byteLength(prefix, 'utf8') > 900) {
-    throw new Error('R2 bucket or backup prefix is invalid.');
+    throw new Error('R2 bucket or staging backup prefix is invalid.');
   }
   return { endpoint, bucket, prefix, accessKeyId, secretAccessKey };
 };
@@ -54,6 +57,7 @@ const createAdapter = (env = process.env, client) => {
     return `${config.prefix}/${key}`;
   };
   const upload = async (file, key) => {
+    assertBackupTransferApproved(env);
     const remoteKey = objectKey(key);
     const source = path.resolve(file);
     const stat = fs.lstatSync(source);

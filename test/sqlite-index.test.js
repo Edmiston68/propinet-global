@@ -111,6 +111,33 @@ test('index guard detects staged secrets and sensitive files without revealing c
   assert.equal(result.stderr.includes('BEGIN ' + 'PRIVATE KEY'), false);
 });
 
+test('all-secrets mode detects credentials already recorded in the index', async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'propinet-git-ci-secrets-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const env = {
+    PATH: process.env.PATH,
+    HOME: directory,
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_AUTHOR_NAME: 'Synthetic Test',
+    GIT_AUTHOR_EMAIL: 'synthetic@example.invalid',
+    GIT_COMMITTER_NAME: 'Synthetic Test',
+    GIT_COMMITTER_EMAIL: 'synthetic@example.invalid'
+  };
+  const git = (...args) => execFileSync('git', args, { cwd: directory, env, encoding: 'utf8' });
+  git('init', '-q');
+  fs.writeFileSync(path.join(directory, 'credentials.txt'), 'ghp_' + 'A1'.repeat(18));
+  fs.writeFileSync(
+    path.join(directory, 'synthetic.txt'),
+    'postgres://propinet_ci:ci-only-postgres-password@127.0.0.1:5432/propinet_test_ci'
+  );
+  git('add', 'credentials.txt', 'synthetic.txt');
+  git('commit', '-qm', 'synthetic fixture');
+
+  assert.deepEqual(await scanIndex(directory), []);
+  const findings = await scanIndex(directory, { scanAllSecrets: true });
+  assert.deepEqual(findings.map(item => item.name), ['credentials.txt']);
+});
+
 test('security guard can scan its own staged implementation and tests', async t => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'propinet-git-guard-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));

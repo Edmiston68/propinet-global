@@ -15,7 +15,7 @@ const { checkBackup } = require('../scripts/check-sqlite-backup');
 const { runBackup } = require('../scripts/run-sqlite-backup');
 const { restoreEncrypted } = require('../scripts/restore-encrypted-sqlite');
 const { rehearse, rehearseWithAlert } = require('../scripts/rehearse-encrypted-sqlite');
-const { transferEncrypted } = require('../scripts/transfer-encrypted-backup');
+const { transferEncrypted, runAdapter } = require('../scripts/transfer-encrypted-backup');
 const { writeReceipt, selectRecoveryPoints, planRetention } = require('../scripts/backup-retention');
 const { checkRetention } = require('../scripts/check-backup-retention');
 const { verifyRemoteRetention } = require('../scripts/verify-remote-retention');
@@ -964,7 +964,14 @@ else if (action === 'download') {
     if (oldCorrupt === undefined) delete process.env.TEST_REMOTE_CORRUPT; else process.env.TEST_REMOTE_CORRUPT = oldCorrupt;
     if (oldFail === undefined) delete process.env.TEST_REMOTE_FAIL; else process.env.TEST_REMOTE_FAIL = oldFail;
   });
-  const result = await runBackup({ source: sourcePath, destDir, exportDir, recipient, transferCommand: adapter });
+  const result = await runBackup({
+    source: sourcePath,
+    destDir,
+    exportDir,
+    recipient,
+    transferCommand: adapter,
+    environment: { STAGING_BACKUP_R2_WRITE_APPROVED: 'true' }
+  });
   assert.equal(sha256(path.join(remote, result.transfer.key)), result.encrypted.checksum);
   assert.equal(fs.statSync(result.receipt).mode & 0o077, 0);
   const retentionOptions = { backupDirectory: destDir, encryptedDirectory: exportDir };
@@ -1046,12 +1053,20 @@ else if (action === 'download') {
   process.env.TEST_REMOTE_CORRUPT = '1';
   await assert.rejects(rehearse({ ...rehearsal, target: path.join(directory, 'corrupt.db') }), /does not match/);
   await assert.rejects(transferEncrypted({
-    file: result.encrypted.path, command: adapter, expectedChecksum: result.encrypted.checksum
+    file: result.encrypted.path, command: adapter, expectedChecksum: result.encrypted.checksum,
+    environment: { STAGING_BACKUP_R2_WRITE_APPROVED: 'true' }
   }), /checksum does not match/);
   delete process.env.TEST_REMOTE_CORRUPT;
   process.env.TEST_REMOTE_FAIL = '1';
   await assert.rejects(rehearse({ ...rehearsal, target: path.join(directory, 'failed-download.db') }), /adapter failed/);
-  await assert.rejects(runBackup({ source: sourcePath, destDir, exportDir, recipient, transferCommand: adapter }), /adapter failed/);
+  await assert.rejects(runBackup({
+    source: sourcePath,
+    destDir,
+    exportDir,
+    recipient,
+    transferCommand: adapter,
+    environment: { STAGING_BACKUP_R2_WRITE_APPROVED: 'true' }
+  }), /adapter failed/);
   await assert.rejects(planRetention(retentionOptions), /without a verified-transfer receipt/);
   for (const name of ['bad-key.db', 'missing-key.db', 'wrong-key.db', 'corrupt.db', 'failed-download.db']) {
     assert.equal(fs.existsSync(path.join(directory, name)), false);
@@ -1167,6 +1182,90 @@ test('scheduler retries a busy snapshot once after reporting the failure', async
   }
 });
 
+test('generic transfer helpers reject upload without exact approval before invoking an adapter', async () => {
+  for (const value of [undefined, '', 'false', 'TRUE', ' true ', true]) {
+    const environment = { STAGING_BACKUP_R2_WRITE_APPROVED: value };
+    await assert.rejects(transferEncrypted({
+      file: '/unused', command: '/unused', expectedChecksum: 'a'.repeat(64), environment
+    }), /STAGING_BACKUP_R2_WRITE_APPROVED=true/);
+    await assert.rejects(runAdapter('/unused', ['upload', '/unused', 'key'], environment),
+      /STAGING_BACKUP_R2_WRITE_APPROVED=true/);
+  }
+});
+
+test('transfer adapters receive the authorized environment for upload and download', async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'propinet-adapter-env-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const adapter = path.join(directory, 'adapter');
+  fs.writeFileSync(adapter, '#!/bin/sh\n[ "$STAGING_BACKUP_R2_WRITE_APPROVED" = true ] && [ "$ADAPTER_TEST_VALUE" = expected ]\n', { mode: 0o700 });
+  const environment = { STAGING_BACKUP_R2_WRITE_APPROVED: 'true', ADAPTER_TEST_VALUE: 'expected' };
+  await runAdapter(adapter, ['upload'], environment);
+  await runAdapter(adapter, ['download'], environment);
+});
+
+test('standalone backup transfer paths require explicit R2 approval', async t => {
+  const { directory, database, sourcePath, destDir } = makeFixture(t);
+  t.after(() => database.close());
+  const exportDir = path.join(directory, 'exports');
+  fs.mkdirSync(destDir);
+  fs.mkdirSync(exportDir);
+  const transfer = path.join(directory, 'transfer');
+  fs.writeFileSync(transfer, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  await assert.rejects(
+    runBackup({
+      source: sourcePath,
+      destDir,
+      exportDir,
+      recipient: 'age1test',
+      transferCommand: transfer,
+      environment: {}
+    }),
+    /STAGING_BACKUP_R2_WRITE_APPROVED=true/
+  );
+  assert.throws(
+    () => startScheduler({
+      options: {
+        source: sourcePath,
+        destDir,
+        exportDir,
+        recipient: 'age1test',
+        transferCommand: transfer
+      },
+      intervalSeconds: 60
+    }),
+    /STAGING_BACKUP_R2_WRITE_APPROVED=true/
+  );
+  const runner = spawnSync(process.execPath, [
+    path.resolve(__dirname, '../scripts/run-sqlite-backup.js'),
+    '--source', sourcePath,
+    '--dest-dir', destDir,
+    '--export-dir', exportDir,
+    '--recipient', 'age1test',
+    '--transfer-command', transfer
+  ], {
+    env: { ...process.env, STAGING_BACKUP_R2_WRITE_APPROVED: '' },
+    encoding: 'utf8'
+  });
+  assert.notEqual(runner.status, 0);
+  assert.match(runner.stderr, /STAGING_BACKUP_R2_WRITE_APPROVED=true/);
+  const scheduler = spawnSync(process.execPath, [
+    path.resolve(__dirname, '../scripts/schedule-sqlite-backup.js'),
+    '--source', sourcePath,
+    '--dest-dir', destDir,
+    '--export-dir', exportDir,
+    '--recipient', 'age1test',
+    '--interval-seconds', '60',
+    '--transfer-command', transfer
+  ], {
+    env: { ...process.env, STAGING_BACKUP_R2_WRITE_APPROVED: '' },
+    encoding: 'utf8'
+  });
+  assert.notEqual(scheduler.status, 0);
+  assert.match(scheduler.stderr, /STAGING_BACKUP_R2_WRITE_APPROVED=true/);
+  assert.equal(fs.existsSync(path.join(directory, 'exports')), true);
+  assert.equal(fs.readdirSync(exportDir).length, 0);
+});
+
 test('scheduler retries a transient transfer once, alerts and retains both local backups', async t => {
   const { directory, database, sourcePath, destDir } = makeFixture(t);
   t.after(() => database.close());
@@ -1184,7 +1283,9 @@ test('scheduler retries a transient transfer once, alerts and retains both local
   fs.writeFileSync(transfer, `#!/bin/sh\nif [ "$1" = upload ]; then\n  if [ ! -e '${marker}' ]; then touch '${marker}'; exit 75; fi\n  cp "$2" '${remote}'\nelse\n  cp '${remote}' "$3"\nfi\n`, { mode: 0o700 });
   fs.writeFileSync(alert, `#!/bin/sh\nprintf '%s\\n' "$1" >> '${alertLog}'\n`, { mode: 0o700 });
   const previousPath = process.env.PATH;
+  const previousApproval = process.env.STAGING_BACKUP_R2_WRITE_APPROVED;
   process.env.PATH = `${bin}${path.delimiter}${previousPath || ''}`;
+  process.env.STAGING_BACKUP_R2_WRITE_APPROVED = 'true';
   const originalError = console.error;
   const originalLog = console.log;
   const events = [];
@@ -1206,6 +1307,8 @@ test('scheduler retries a transient transfer once, alerts and retains both local
     assert.equal(JSON.parse(fs.readFileSync(statusFile, 'utf8')).event, 'sqlite_backup_alert_failed');
   } finally {
     process.env.PATH = previousPath;
+    if (previousApproval === undefined) delete process.env.STAGING_BACKUP_R2_WRITE_APPROVED;
+    else process.env.STAGING_BACKUP_R2_WRITE_APPROVED = previousApproval;
     console.error = originalError;
     console.log = originalLog;
   }
@@ -1707,7 +1810,14 @@ test('backup job fails when a valid snapshot changes before encryption', async t
     return result;
   };
   try {
-    await assert.rejects(runBackup({ source: sourcePath, destDir, exportDir, recipient: 'age1test', transferCommand: transfer }), /changed between snapshot/);
+    await assert.rejects(runBackup({
+      source: sourcePath,
+      destDir,
+      exportDir,
+      recipient: 'age1test',
+      transferCommand: transfer,
+      environment: { STAGING_BACKUP_R2_WRITE_APPROVED: 'true' }
+    }), /changed between snapshot/);
     assert.equal(fs.existsSync(transferred), false);
   } finally {
     fs.linkSync = originalLink;

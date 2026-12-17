@@ -111,6 +111,10 @@ test('business API supports moderated opportunities, alerts, groups, trades, and
   });
   assert.equal(allowedPreflight.status, 204);
   assert.equal(allowedPreflight.headers.get('access-control-allow-origin'), 'https://propinet.test');
+  const allowedMethods = allowedPreflight.headers.get('access-control-allow-methods').toLowerCase().split(',').map(value => value.trim());
+  const allowedHeaders = allowedPreflight.headers.get('access-control-allow-headers').toLowerCase().split(',').map(value => value.trim());
+  for (const method of ['get', 'post', 'put', 'patch', 'delete']) assert.ok(allowedMethods.includes(method));
+  for (const header of ['authorization', 'content-type']) assert.ok(allowedHeaders.includes(header));
   const deniedOrigin = await fetch(`${baseUrl}/api/health`, {
     headers: { Origin: 'https://untrusted.test' }
   });

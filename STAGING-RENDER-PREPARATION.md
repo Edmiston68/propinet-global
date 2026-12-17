@@ -53,11 +53,47 @@ recovery access is ambiguous.
 
 Read-only check on 5 December 2026: Render CLI authentication succeeded, one
 workspace was accessible, and the active workspace listed no services,
-including previews. No actual staging service or disk configuration was
-verified; the owner must identify the intended account/workspace and service.
+including previews. This is historical evidence, not the current service
+inventory. A later owner-reported staging service is
+`propinet-global-staging-1208`; its account, disk and current configuration
+still require independent verification.
 The template's enabled scheduler starts a backup immediately, so its first
 startup can write to R2. Explicit authorization for that external write is
 required in addition to any staging deployment authorization.
+
+### Provider snapshot - 16 December 2026
+
+The approved service's four customer and payment feature flags are explicitly
+`false`, satisfying the previously failed email-only startup check. This is
+configuration evidence, not proof of a successful startup. The approved
+frontend origin is still unknown; obtain it from the owner and set the exact
+same HTTPS origin in Render `CORS_ORIGIN` and GitHub's protected
+`STAGING_FRONTEND_ORIGIN`. The current Render CORS origin is a production host.
+The custom production domain and `propinetglobalcom.netlify.app` serve the
+same production frontend; neither is an approved staging frontend.
+
+The application reads `RESEND_API_KEY`, `EMAIL_FROM` and
+`BACKUP_ALERT_EMAIL`; `RESEND_FROM_EMAIL` and `BACKUP_ALERT_RECIPIENT` are not
+aliases. The service has a Resend key and sender configured, but the
+allowlist is empty, the backup recipient does not match the approved
+administrator recipient, and provider-isolation approval is `false`.
+The latest Resend domain API request returned HTTP 403, so sender-domain
+verification and key scope remain unconfirmed. Verify the staging-only account,
+key scope and sender, then configure the same sole approved address as
+`ADMIN_EMAIL`, `BACKUP_ALERT_EMAIL` and `STAGING_EMAIL_ALLOWLIST`. Set
+`STAGING_EMAIL_PROVIDER_ISOLATION_APPROVED=true` only after that isolation is
+independently verified and approved.
+
+The R2 endpoint, bucket, credentials and age recipient are configured, but
+remote ownership, access and recovery are unverified. The current prefix has
+a trailing slash rejected by the candidate; use an owner-approved prefix
+beginning with the separate `staging` segment and without a trailing slash.
+Keep `STAGING_BACKUP_R2_WRITE_APPROVED=false` until the exact destination,
+least-privilege scope, costs, recipient, independent recovery-key custody and
+immediate first write are approved. The current R2 adapter also requires this
+flag for downloads: authorize a read and use an isolated recovery environment,
+not the running service, for a rehearsal. Never enable the flag on the
+service merely to test a download.
 
 1. **R2 recovery:** Identify the approved account, endpoint, bucket, prefix,
    least-privilege access, separate recovery host and independently held age
@@ -111,6 +147,7 @@ application readiness. A locally timed restore is not the complete RTO.
 | `DATABASE_PATH` | `/app/data/propinet.db` | Uses the persistent disk mount. |
 | `REQUIRED_SQLITE_MOUNT_PATH` | `/app/data` | Refuses startup if the expected writable mount is absent. |
 | `BACKUP_DIR` | `/app/data/backups` | Temporary same-volume backup destination during first verification. |
+| `STAGING_BACKUP_ENABLED` | `true` | Enables the reviewed staging backup implementation. |
 | `AUTHENTICATION_ENABLED` | `false` | Prevents customer account access until accepted. |
 | `MARKETPLACE_ENABLED` | `false` | Prevents listing/report/saved-item access until accepted. |
 | `ENQUIRIES_ENABLED` | `false` | Prevents enquiry access until accepted. |
@@ -132,18 +169,29 @@ These values use `sync: false` and must never be committed to the Blueprint:
 | Variable | Classification | Staging requirement |
 |---|---|---|
 | `JWT_SECRET` | Secret | Unique staging-only random value, at least 32 characters. |
-| `ADMIN_EMAIL` | Sensitive operational value | Deliverable staging administrator address. |
+| `ADMIN_EMAIL` | Sensitive operational value | The sole owner-approved staging recipient, configured privately. |
 | `ADMIN_PASSWORD` | Secret | Unique staging value, at least 12 characters and at most 1024 UTF-8 bytes. |
-| `CORS_ORIGIN` | Configuration | Exact HTTPS staging frontend origin(s), comma-separated. |
+| `CORS_ORIGIN` | Configuration | One exact HTTPS staging frontend origin, matching `STAGING_FRONTEND_ORIGIN`. |
 | `PUBLIC_SITE_URL` | Configuration | Leave blank for now; reset links require a trusted staging frontend origin if separately approved. |
 | `TRUST_PROXY` | Configuration | Leave blank for now; any future value requires separate approval and verification of Render's actual proxy path. |
 | `RESEND_API_KEY` | Secret | Staging-only email provider key. |
 | `EMAIL_FROM` | Controlled configuration | Verified staging sender. |
-| `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER` | Sensitive or secret | Outstanding; leave unconfigured until separately approved. |
+| `STAGING_EMAIL_PROVIDER_ISOLATION_APPROVED` | Controlled configuration | Set to `true` only after confirming the Resend credential, sender and permitted recipients cannot target production configuration. |
+| `STAGING_EMAIL_ALLOWLIST` | Sensitive operational value | The sole owner-approved staging recipient; other recipients are blocked. |
 | `BACKUP_AGE_RECIPIENT` | Configuration | Public encryption recipient; keep the corresponding private identity outside the service. |
-| `BACKUP_ALERT_EMAIL` | Sensitive operational value | Owner-approved staging recovery alert recipient. |
+| `STAGING_BACKUP_R2_WRITE_APPROVED` | Controlled configuration | Set to `true` only after the exact staging R2 destination, least-privilege credential scope, alert recipient and recovery-key custody are approved. |
+| `BACKUP_ALERT_EMAIL` | Sensitive operational value | The same owner-approved staging recipient. |
 | `R2_ENDPOINT`, `R2_BUCKET_NAME`, `R2_BACKUP_PREFIX` | Configuration | Approved private backup destination and prefix. |
 | `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | Secret | Least-privilege staging backup credentials. |
+
+Configure `ADMIN_EMAIL`, `STAGING_EMAIL_ALLOWLIST` and `BACKUP_ALERT_EMAIL`
+privately to the same sole owner-approved staging recipient. Keep the Blueprint
+prompts and production configuration unchanged. No other staging email
+recipient is approved.
+
+Twilio remains outstanding and is not prompted by the staging Blueprint.
+Do not configure `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, or
+`TWILIO_FROM_NUMBER` until separately approved.
 
 Render supplies `PORT`; do not hardcode it for the service. The explicit
 staging email-only mode requires Resend and an administrator email but not
@@ -151,6 +199,57 @@ Twilio. It refuses to start if any customer or payment gate is not explicitly
 disabled, and SMS remains disabled even with Twilio credentials. Do not set
 this staging exception on production: without it, production still requires
 both notification providers.
+
+Staging email-only mode requires
+`STAGING_EMAIL_PROVIDER_ISOLATION_APPROVED=true` and an exact
+`STAGING_EMAIL_ALLOWLIST` containing exactly one recipient. Startup fails if the list is missing or malformed or
+does not include the administrator; backup startup also requires its recovery
+recipient to be listed. Every staging email is checked against the normalized
+exact allowlist before a provider request, so an unlisted recipient fails
+closed. The approval flag remains a fail-closed owner attestation, not provider
+verification: startup cannot prove Resend account or credential scope from an
+API key. Email-only staging backups require the bundled alert adapter; custom
+`BACKUP_ALERT_COMMAND` values are rejected at startup and by deployment preflight.
+Operators must also verify privately that the configured recipient is the
+approved address; the application does not hard-code that address.
+
+The protected GitHub `staging` environment must also provide
+`STAGING_FRONTEND_ORIGIN` as the exact approved Netlify staging HTTPS origin.
+Before triggering Render, deployment preflight compares it with
+`CORS_ORIGIN` and rejects a missing, additional, or production frontend origin.
+Staging startup also rejects the known production frontend and API hostnames,
+including trailing-dot and alternate-port forms, before opening SQLite.
+If `PUBLIC_SITE_URL` is configured, it must exactly match the same staging
+frontend origin.
+
+For an authorized staging frontend build, set the public Netlify build variable
+`PUBLIC_API_BASE_URL` to the approved Render staging service's exact HTTPS
+origin, without `/api` or a trailing path. Keep it separate from production
+and do not put backend secrets in Netlify. The build writes this origin to
+`api-config.js`; browser requests append `/api`. After a separately authorized
+deployment, the staging verifier checks that file, API readiness, CORS origin
+and browser preflight for the supported methods and authorization/JSON headers.
+
+`STAGING_BACKUP_R2_WRITE_APPROVED` is intentionally fail-closed. If it is
+absent or not exactly `true`, application startup stops before backup
+directories are created, SQLite is opened, or the scheduler can perform its
+immediate first cycle. The deployment preflight also requires `true`, a staging-specific R2
+prefix beginning with `staging`, and rejects the known production frontend and
+API hostnames. This is an explicit owner attestation, not proof of provider-side
+credential scope; R2 ownership and permissions still require independent
+owner verification.
+
+### Existing service reconciliation
+
+A read-only check of `propinet-global-staging-1208` found a valid existing age
+public recipient under the mistaken key
+`BACKUP_AGE_RECIPIENTBACKUP_AGE_RECIPIENT`. After separate authorization,
+preserve that value and configure it under `BACKUP_AGE_RECIPIENT`; do not
+generate a replacement. The service also needs the fixed values in the table
+above, an approved separate staging `CORS_ORIGIN`, and an approved R2 prefix
+whose first path segment is `staging`. Changing the prefix does not move existing
+objects. Verify the destination and permissions before approving a write.
+These observations do not constitute permission to change provider settings.
 
 ### Excluded variables
 
@@ -175,8 +274,9 @@ Do not configure any of the following in this staging Blueprint:
 4. Approve staging operator accounts, secret-manager access and provider MFA.
 5. Define the HTTPS staging frontend origin for `CORS_ORIGIN`. Leave
    `PUBLIC_SITE_URL` and `TRUST_PROXY` blank for now.
-6. Approve the staging Resend sender and alert recipient; leave Twilio
-   outstanding until separately approved.
+6. Verify the staging Resend account, credential scope and sender/domain; the
+   staging recipient is approved, but provider verification and delivery remain
+   unconfirmed. Leave Twilio outstanding until separately approved.
 7. Approve an encrypted off-volume backup destination and recovery arrangements.
 8. Record retention, incident contacts and rollback owner; verify the owner's
    24-hour RPO and 8-hour RTO targets.
@@ -262,7 +362,8 @@ After separate service-creation approval, record the following without exposing
 environment values:
 
 ```sh
-STAGING_API_ORIGIN=https://<approved-staging-service>.onrender.com
+STAGING_API_ORIGIN=https://propinet-global-staging-1208.onrender.com
+STAGING_FRONTEND_ORIGIN=https://<approved-separate-staging-netlify-site>
 
 curl -fsS "$STAGING_API_ORIGIN/api/health"
 curl -fsS "$STAGING_API_ORIGIN/api/ready"
@@ -540,12 +641,25 @@ disabled in the public catalog and that an unsigned payment webhook returns
 Before the workflow can be used, an authorized operator must configure the
 `RENDER_STAGING_DEPLOY_HOOK_URL` and `RENDER_STAGING_API_KEY` environment
 secrets, the `RENDER_STAGING_SERVICE_ID`, `RENDER_STAGING_OWNER_ID`, and
-`STAGING_API_ORIGIN` environment variables, and ensure the GitHub `staging`
-environment has the required reviewers. Independently approve and pin the
+`STAGING_API_ORIGIN` and `STAGING_FRONTEND_ORIGIN` environment variables,
+and ensure the GitHub `staging` environment has the required reviewers. Independently approve and pin the
 service, owner and exact HTTPS origin. The API key must be able to read the
-service, its environment variables and deployment status; verify the minimum
-available permissions and API compatibility before use. The preflight rejects
-mismatches and unsafe feature settings, but does not establish disk isolation,
+service, its environment variables, all environment groups in the owner
+workspace and deployment status; verify the minimum available permissions and
+API compatibility before use. The preflight rejects linked environment groups,
+an incomplete group listing, or a failed group lookup because service variable
+listings [omit inherited group values](https://api-docs.render.com/reference/get-env-vars-for-service).
+Independently confirm the token can see
+every group in the workspace; a restricted view cannot prove isolation. The reviewed service
+identity is `propinet-global-staging-1208`, matching the existing Render
+service reported by the owner; the attached disk and current configuration
+remain unverified. The preflight rejects mismatched
+service identity, repository, root directory, Docker runtime, branch,
+auto-deploy, autoscaling, disk, health-check, startup-variable and
+unsafe feature settings. The trigger and standalone verifier reject the known
+production frontend and API hostnames, including trailing-dot and alternate-port
+forms; other production aliases must still be identified and excluded during
+the independent origin review. They do not establish disk isolation,
 credential separation, R2 isolation or independent monitoring. Those remain
 separate, unverified operational requirements. The Render service's first deployment
 still requires separate Gate 11 execution approval. No workflow has been
@@ -553,15 +667,24 @@ dispatched by this preparation work. A queued response without a deployment ID
 or a timed-out request requires dashboard inspection before any retry; the
 request may still have initiated a deployment.
 
+The workflow does not automatically roll back or redeploy on failure. A failed
+verification may leave the candidate live: stop and inspect the service and
+verification details. The required `rollback_sha` is a reference only; an
+ancestor SHA does not establish database compatibility or recovery readiness.
+Before any separately authorized manual rollback or redeployment, verify the
+prior image and matching backup, preserve the candidate database and sidecars,
+and follow the recovery procedure above. Provider-backed recovery and rollback
+remain unverified.
+
 | Blocker | Required approval/action | Verification |
 |---|---|---|
 | Region configuration unverified | Record the rationale for owner-selected Frankfurt. | Render service configuration and evidence record. |
 | Plan capacity unverified | Verify the owner-selected Starter plan and workload capacity. | Render service plan and capacity evidence. Review costs and monitoring separately; an estimate alone is not a Gate 11 blocker. |
 | Release revision and CI | Verify the reviewed release branch and its exact revision. | Exact commit/revision and passing CI result. |
-| Staging frontend origin unknown | Provision/approve a separate Netlify staging context without production secrets. | Exact HTTPS origin and generated public API configuration. |
-| Staging secrets absent | Privately configure separate JWT/admin/email values; leave SMS outstanding. | Redacted environment register and successful production-mode staging startup. |
+| Staging frontend origin unknown | Provision/approve a separate Netlify staging context without production secrets, then record its exact origin in `STAGING_FRONTEND_ORIGIN`; configure the matching Render `CORS_ORIGIN` and, when used, `PUBLIC_SITE_URL`. | Exact HTTPS origin, matching Render CORS configuration and generated public API configuration. |
+| Staging secrets absent or unverified | Privately configure separate JWT/admin/email values; leave SMS outstanding. The workflow validates their presence and format without printing values, and validates the public age recipient with `age` before triggering deployment. | Redacted environment register and successful production-mode staging startup. |
 | Proxy policy unknown | Inspect Render forwarded-header behavior without assuming a hop count. | Rate-limit and forwarded-HTTPS edge tests. |
-| Off-volume recovery unverified | Approve R2, or separately review implementation and explicitly approve an alternative destination; approve retention, restricted access and costs, and establish separate key custody and recovery. | Real transfer and later retrieval, protected checksums, and independent isolated restore without the original volume. |
+| Off-volume recovery unverified | Approve R2, or separately review implementation and explicitly approve an alternative destination; approve retention, restricted access and costs, and establish separate key custody and recovery. The workflow validates R2 and encryption-setting presence and syntax before deployment, but does not contact R2. | Real transfer and later retrieval, protected checksums, and independent isolated restore without the original volume. |
 | Monitoring not connected | Approve alert channel and named recipients. | Trigger readiness, restart, disk and backup-age alerts. |
 | Recovery targets unverified | Assign incident, key-custody and rollback roles; retain the owner-recorded 24-hour RPO and 8-hour RTO. | Demonstrate a usable off-volume point within 24 hours and end-to-end recovery within 8 hours; record monitoring, response and rollback evidence. |
 | DNS/TLS staging decision unresolved | Use the Render hostname initially, or approve a staging subdomain later. | Certificate verification and HTTPS request evidence. |

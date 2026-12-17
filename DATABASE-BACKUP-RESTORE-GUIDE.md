@@ -197,6 +197,8 @@ is `auto`. Credentials must not be blank or contain surrounding whitespace.
 Provision bucket-scoped credentials separately. Uploads use
 conditional creation and downloads verify stored SHA-256 metadata; the job
 also verifies downloaded ciphertext against its independently recorded digest.
+The staging approval mode requires `R2_BACKUP_PREFIX` to begin with the
+separate path segment `staging`; the runtime adapter rejects production prefixes.
 No R2 account, destination, credentials, lifecycle or retention policy is
 configured by this repository. Local tests use a mock; remote availability, access controls, retention,
 failure domains and future retrieval remain unverified. A failed transfer can
@@ -234,7 +236,11 @@ files before retrying. Killing the scheduler itself can leave its worker running
 verify the worker has stopped before cleanup. The scheduler cannot report its
 own death and needs independent monitoring.
 
-The staging template opts in with `STAGING_BACKUP_ENABLED=true`. After the
+The staging template opts in with `STAGING_BACKUP_ENABLED=true`. Any external
+R2 transfer through the backup runner, scheduler, generic transfer helper, or R2 adapter also requires
+`STAGING_BACKUP_R2_WRITE_APPROVED=true`. Missing approval fails before a backup
+transfer command is started. Local backup creation without a transfer command
+remains available for authorized recovery preparation. After the
 application initializes SQLite, it starts the scheduler on the same mounted
 data directory with a 12-hour interval, the R2 adapter, and persistent status.
 It selects the bundled `scripts/backup-alert.js` adapter, which uses the

@@ -23,14 +23,20 @@ const secretPatterns = [
   /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,255}\b/,
   /\bgithub_pat_[A-Za-z0-9_]{40,255}\b/,
   /\bAKIA[0-9A-Z]{16}\b/,
-  /\bsk_live_[A-Za-z0-9]{20,255}\b/,
-  /\b(?:postgres(?:ql)?|mysql):\/\/[^\s/:@]+:[^\s/@]{8,}@[^\s/]+/i
+  /\bsk_live_[A-Za-z0-9]{20,255}\b/
 ];
+const databaseCredentialPattern = /\b(?:postgres(?:ql)?|mysql):\/\/[^\s/:@]+:([^\s/@]{8,})@[^\s/]+/gi;
 const secretAssignment = /\b(?:JWT_SECRET|ADMIN_PASSWORD|RESEND_API_KEY|TWILIO_AUTH_TOKEN|PAYSTACK_SECRET_KEY|PAYSTACK_WEBHOOK_SECRET|STRIPE_SECRET_KEY|STRIPE_WEBHOOK_SECRET)\s*[:=]\s*(['"])([^'"\r\n]{16,256})\1/g;
+const isSyntheticCredential = value => (
+  /^(?:test|dummy|fake|synthetic|example|sample|replace|placeholder|your[-_]|development|dev[-_]|ci[-_]only)/i.test(value)
+);
 const hasSecret = text => {
   if (secretPatterns.some(pattern => pattern.test(text))) return true;
+  for (const match of text.matchAll(databaseCredentialPattern)) {
+    if (!isSyntheticCredential(match[1])) return true;
+  }
   for (const match of text.matchAll(secretAssignment)) {
-    if (!/^(?:test|dummy|fake|synthetic|example|sample|replace|placeholder|your[-_]|development|dev[-_])/i.test(match[2])) return true;
+    if (!isSyntheticCredential(match[2])) return true;
   }
   return false;
 };
@@ -57,7 +63,8 @@ const inspectBlob = (object, cwd, scanSecrets) => new Promise((resolve, reject) 
   });
 });
 
-const scanIndex = async (cwd = process.cwd()) => {
+const scanIndex = async (cwd = process.cwd(), options = {}) => {
+  const scanAllSecrets = options.scanAllSecrets === true;
   const result = spawnSync('git', ['ls-files', '--stage', '-z'], { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   if (result.error || result.status !== 0) {
     throw result.error || new Error(`Unable to inspect Git index: ${result.stderr.trim()}`);
@@ -85,7 +92,7 @@ const scanIndex = async (cwd = process.cwd()) => {
       continue;
     }
     if (mode === '120000') continue;
-    const { header, secret } = await inspectBlob(object, cwd, stagedNames.has(name));
+    const { header, secret } = await inspectBlob(object, cwd, scanAllSecrets || stagedNames.has(name));
     if (header.equals(sqliteHeader) || walHeaders.some(wal => header.subarray(0, 4).equals(wal))
       || header.subarray(0, 8).equals(journalHeader)) {
       findings.push({ name, stage, reason: 'SQLite, WAL or rollback journal file signature' });
@@ -106,7 +113,8 @@ const scanIndex = async (cwd = process.cwd()) => {
 };
 
 if (require.main === module) {
-  scanIndex().then(findings => {
+  const scanAllSecrets = process.argv.slice(2).includes('--all-secrets');
+  scanIndex(process.cwd(), { scanAllSecrets }).then(findings => {
     if (findings.length) {
       console.error('Potential sensitive data in the Git index; review before committing:');
       for (const finding of findings) {

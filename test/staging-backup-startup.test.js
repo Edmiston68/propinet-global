@@ -51,6 +51,33 @@ test('server refuses a missing required mount before creating the database', t =
   assert.equal(fs.existsSync(database), false);
 });
 
+test('staging startup rejects production frontend origins before opening SQLite', t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'propinet-staging-origin-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const database = path.join(directory, 'db.sqlite');
+  for (const [origin, staging] of [
+    ['https://propinetglobal.com', { STAGING_EMAIL_ONLY: 'true' }],
+    ['https://WWW.PROPINETGLOBAL.COM.:8443', { STAGING_EMAIL_ONLY: ' true ' }],
+    ['https://PROPINETGLOBALCOM.NETLIFY.APP.:8443', { STAGING_EMAIL_ONLY: 'true' }],
+    ['https://api.propinetglobal.com', { STAGING_BACKUP_ENABLED: 'true' }]
+  ]) {
+    const result = spawnSync(process.execPath, [path.resolve(__dirname, '../server.js')], {
+      cwd: directory,
+      env: {
+        PATH: process.env.PATH, NODE_ENV: 'production',
+        JWT_SECRET: 'synthetic-unique-secret-for-production-staging-tests',
+        DATABASE_BACKEND: 'sqlite', DATABASE_PATH: database,
+        CORS_ORIGIN: origin, ...staging
+      },
+      encoding: 'utf8',
+      timeout: 10000
+    });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /production API hostname or frontend hostname/);
+    assert.equal(fs.existsSync(database), false);
+  }
+});
+
 test('staging application starts and stops its scheduler on the SQLite disk', async t => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'propinet-staging-backup-startup-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
@@ -82,7 +109,8 @@ test('staging application starts and stops its scheduler on the SQLite disk', as
       PROPINET_LOCAL_DEVELOPMENT: 'true', HOST: '127.0.0.1', PORT: '0',
       DATABASE_BACKEND: 'sqlite', DATABASE_PATH: path.join(directory, 'source.db'),
       BACKUP_DIR: path.join(directory, 'backups'),
-      STAGING_BACKUP_ENABLED: 'true', BACKUP_AGE_RECIPIENT: 'age1synthetic',
+      STAGING_BACKUP_ENABLED: 'true', STAGING_BACKUP_R2_WRITE_APPROVED: 'true',
+      BACKUP_AGE_RECIPIENT: 'age1synthetic',
       BACKUP_ALERT_COMMAND: alert, TEST_SERVER: server
     },
     stdio: ['ignore', 'ignore', 'pipe', 'ipc']
@@ -110,8 +138,7 @@ test('staging application starts and stops its scheduler on the SQLite disk', as
 test('production-mode staging starts without Twilio while customer features remain disabled', async t => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'propinet-staging-email-startup-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
-  const alert = path.join(directory, 'alert');
-  fs.writeFileSync(alert, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  const alert = path.resolve(__dirname, '../scripts/backup-alert.js');
   fs.writeFileSync(path.join(directory, 'age'), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
   const server = path.resolve(__dirname, '../server.js');
   const script = `
@@ -137,9 +164,13 @@ test('production-mode staging starts without Twilio while customer features rema
       ADMIN_EMAIL: 'admin@propinet.test', ADMIN_PASSWORD: 'synthetic-password-for-staging-tests',
       CORS_ORIGIN: 'https://staging.propinet.test', RESEND_API_KEY: 'synthetic-key',
       EMAIL_FROM: 'noreply@propinet.test', STAGING_EMAIL_ONLY: 'true',
+      STAGING_EMAIL_PROVIDER_ISOLATION_APPROVED: 'true',
+      STAGING_EMAIL_ALLOWLIST: 'admin@propinet.test',
       AUTHENTICATION_ENABLED: 'false', MARKETPLACE_ENABLED: 'false', ENQUIRIES_ENABLED: 'false',
       PAYMENTS_ENABLED: 'false', DATABASE_BACKEND: 'sqlite', DATABASE_PATH: path.join(directory, 'source.db'),
-      STAGING_BACKUP_ENABLED: 'true', BACKUP_AGE_RECIPIENT: 'age1synthetic',
+      STAGING_BACKUP_ENABLED: 'true', STAGING_BACKUP_R2_WRITE_APPROVED: 'true',
+      BACKUP_AGE_RECIPIENT: 'age1synthetic',
+      BACKUP_ALERT_EMAIL: 'admin@propinet.test', BACKUP_ALERT_STATE_DIR: path.join(directory, 'backups'),
       BACKUP_ALERT_COMMAND: alert, TEST_SERVER: server
     },
     stdio: ['ignore', 'ignore', 'pipe', 'ipc']
@@ -156,6 +187,27 @@ test('production-mode staging starts without Twilio while customer features rema
   assert.equal(started, true, errors);
   assert.equal(outcome.signal, null);
   assert.equal(outcome.code, 0, errors);
+});
+
+test('staging email-only mode rejects custom backup alert commands before database initialization', t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'propinet-staging-custom-alert-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const database = path.join(directory, 'source.db');
+  const result = spawnSync(process.execPath, [path.resolve(__dirname, '../server.js')], {
+    cwd: directory,
+    env: {
+      PATH: process.env.PATH, NODE_ENV: 'development', PROPINET_LOCAL_DEVELOPMENT: 'true',
+      HOST: '127.0.0.1', DATABASE_BACKEND: 'sqlite', DATABASE_PATH: database,
+      STAGING_BACKUP_ENABLED: 'true', STAGING_BACKUP_R2_WRITE_APPROVED: 'true',
+      BACKUP_AGE_RECIPIENT: 'age1synthetic', BACKUP_ALERT_COMMAND: path.join(directory, 'custom-alert'),
+      STAGING_EMAIL_ONLY: 'true', AUTHENTICATION_ENABLED: 'false', MARKETPLACE_ENABLED: 'false',
+      ENQUIRIES_ENABLED: 'false', PAYMENTS_ENABLED: 'false'
+    },
+    encoding: 'utf8', timeout: 10000
+  });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /require the bundled recovery alert adapter/);
+  assert.equal(fs.existsSync(database), false);
 });
 
 test('staging startup rejects a backup directory inconsistent with its SQLite disk', t => {
@@ -180,7 +232,8 @@ test('staging startup rejects a backup directory inconsistent with its SQLite di
       PATH: `${directory}:${process.env.PATH}`, TMPDIR: directory, NODE_ENV: 'development',
       PROPINET_LOCAL_DEVELOPMENT: 'true', HOST: '127.0.0.1', PORT: '0',
       DATABASE_BACKEND: 'sqlite', DATABASE_PATH: path.join(directory, 'source.db'),
-      STAGING_BACKUP_ENABLED: 'true', BACKUP_AGE_RECIPIENT: 'age1synthetic',
+      STAGING_BACKUP_ENABLED: 'true', STAGING_BACKUP_R2_WRITE_APPROVED: 'true',
+      BACKUP_AGE_RECIPIENT: 'age1synthetic',
       BACKUP_DIR: path.join(directory, 'other-backups'),
       BACKUP_ALERT_COMMAND: alert, TEST_SERVER: server
     },
@@ -189,6 +242,7 @@ test('staging startup rejects a backup directory inconsistent with its SQLite di
   });
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /BACKUP_DIR must match the staging SQLite backup directory/);
+  assert.equal(fs.existsSync(path.join(directory, 'source.db')), false);
 });
 
 test('bundled recovery alert requires a recipient before staging startup', t => {
@@ -200,7 +254,8 @@ test('bundled recovery alert requires a recipient before staging startup', t => 
       PATH: process.env.PATH, TMPDIR: directory, NODE_ENV: 'development',
       PROPINET_LOCAL_DEVELOPMENT: 'true', HOST: '127.0.0.1', PORT: '0',
       DATABASE_BACKEND: 'sqlite', DATABASE_PATH: path.join(directory, 'source.db'),
-      STAGING_BACKUP_ENABLED: 'true', BACKUP_AGE_RECIPIENT: 'age1synthetic',
+      STAGING_BACKUP_ENABLED: 'true', STAGING_BACKUP_R2_WRITE_APPROVED: 'true',
+      BACKUP_AGE_RECIPIENT: 'age1synthetic',
       BACKUP_ALERT_COMMAND: path.resolve(__dirname, '../scripts/backup-alert.js')
     },
     encoding: 'utf8',
@@ -208,6 +263,67 @@ test('bundled recovery alert requires a recipient before staging startup', t => 
   });
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /valid recovery alert email/);
+  assert.equal(fs.existsSync(path.join(directory, 'source.db')), false);
+});
+
+test('staging startup requires explicit approval before an immediate R2 write', t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'propinet-staging-write-approval-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const alert = path.join(directory, 'alert');
+  fs.writeFileSync(alert, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  const schedulerMarker = path.join(directory, 'scheduler-loaded');
+  const script = `
+    const Module = require('node:module');
+    const original = Module._load;
+    Module._load = function(request, parent, isMain) {
+      if (request === './scripts/schedule-sqlite-backup') {
+        require('node:fs').writeFileSync(process.env.TEST_SCHEDULER_MARKER, 'loaded');
+      }
+      return original.call(this, request, parent, isMain);
+    };
+    require(process.env.TEST_SERVER);
+  `;
+  const result = spawnSync(process.execPath, ['-e', script], {
+    cwd: directory,
+    env: {
+      PATH: process.env.PATH, TMPDIR: directory, NODE_ENV: 'development',
+      PROPINET_LOCAL_DEVELOPMENT: 'true', HOST: '127.0.0.1', PORT: '0',
+      DATABASE_BACKEND: 'sqlite', DATABASE_PATH: path.join(directory, 'source.db'),
+      STAGING_BACKUP_ENABLED: 'true', BACKUP_AGE_RECIPIENT: 'age1synthetic',
+      BACKUP_ALERT_COMMAND: alert,
+      TEST_SERVER: path.resolve(__dirname, '../server.js'),
+      TEST_SCHEDULER_MARKER: schedulerMarker
+    },
+    encoding: 'utf8',
+    timeout: 10000
+  });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /explicit approval.*immediate encrypted R2 write/);
+  assert.equal(fs.existsSync(schedulerMarker), false);
+  assert.equal(fs.existsSync(path.join(directory, 'source.db')), false);
+});
+
+test('missing backup approval leaves an existing SQLite database unchanged', t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'propinet-staging-existing-db-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const database = path.join(directory, 'source.db');
+  const connection = new (require('better-sqlite3'))(database);
+  connection.exec('CREATE TABLE marker (value TEXT); INSERT INTO marker VALUES (\'synthetic\')');
+  connection.close();
+  const original = fs.readFileSync(database);
+  const result = spawnSync(process.execPath, [path.resolve(__dirname, '../server.js')], {
+    cwd: directory,
+    env: {
+      PATH: process.env.PATH, NODE_ENV: 'development',
+      PROPINET_LOCAL_DEVELOPMENT: 'true', HOST: '127.0.0.1',
+      DATABASE_BACKEND: 'sqlite', DATABASE_PATH: database, STAGING_BACKUP_ENABLED: 'true'
+    },
+    encoding: 'utf8',
+    timeout: 10000
+  });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /explicit approval.*immediate encrypted R2 write/);
+  assert.deepEqual(fs.readFileSync(database), original);
 });
 
 test('staging backup rejects an invalid age recipient before starting the service', t => {
@@ -222,7 +338,8 @@ test('staging backup rejects an invalid age recipient before starting the servic
       PATH: `${directory}:${process.env.PATH}`, TMPDIR: directory, NODE_ENV: 'development',
       PROPINET_LOCAL_DEVELOPMENT: 'true', HOST: '127.0.0.1', PORT: '0',
       DATABASE_BACKEND: 'sqlite', DATABASE_PATH: path.join(directory, 'source.db'),
-      STAGING_BACKUP_ENABLED: 'true', BACKUP_AGE_RECIPIENT: 'age1invalid',
+      STAGING_BACKUP_ENABLED: 'true', STAGING_BACKUP_R2_WRITE_APPROVED: 'true',
+      BACKUP_AGE_RECIPIENT: 'age1invalid',
       BACKUP_ALERT_COMMAND: alert
     },
     encoding: 'utf8',
@@ -230,6 +347,7 @@ test('staging backup rejects an invalid age recipient before starting the servic
   });
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /working age executable and valid public recipient/);
+  assert.equal(fs.existsSync(path.join(directory, 'source.db')), false);
 });
 
 const ageAvailable = spawnSync('age', ['--version'], { stdio: 'ignore' }).status === 0
@@ -252,7 +370,8 @@ test('real age accepts a generated recipient and rejects an invalid one at start
       PATH: process.env.PATH, TMPDIR: directory, NODE_ENV: 'development',
       PROPINET_LOCAL_DEVELOPMENT: 'true', HOST: '127.0.0.1', PORT: '0',
       DATABASE_BACKEND: 'sqlite', DATABASE_PATH: path.join(directory, 'source.db'),
-      STAGING_BACKUP_ENABLED: 'true', BACKUP_AGE_RECIPIENT: value,
+      STAGING_BACKUP_ENABLED: 'true', STAGING_BACKUP_R2_WRITE_APPROVED: 'true',
+      BACKUP_AGE_RECIPIENT: value,
       BACKUP_ALERT_COMMAND: alert
     },
     encoding: 'utf8',

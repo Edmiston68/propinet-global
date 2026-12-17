@@ -15,7 +15,7 @@ previews:
 
 services:
   - type: web
-    name: propinet-global-api-staging
+    name: propinet-global-staging-1208
     runtime: docker
     plan: "0.5c-512mb"
     region: frankfurt
@@ -42,6 +42,8 @@ services:
         value: /app/data/backups
       - key: STAGING_BACKUP_ENABLED
         value: "true"
+      - key: STAGING_BACKUP_R2_WRITE_APPROVED
+        sync: false
       - key: BACKUP_AGE_RECIPIENT
         sync: false
       - key: BACKUP_ALERT_COMMAND
@@ -92,9 +94,7 @@ services:
         sync: false
       - key: STAGING_EMAIL_ONLY
         value: "true"
-      - key: TWILIO_ACCOUNT_SID
+      - key: STAGING_EMAIL_PROVIDER_ISOLATION_APPROVED
         sync: false
-      - key: TWILIO_AUTH_TOKEN
-        sync: false
-      - key: TWILIO_FROM_NUMBER
+      - key: STAGING_EMAIL_ALLOWLIST
         sync: false

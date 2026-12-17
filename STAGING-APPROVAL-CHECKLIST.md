@@ -154,16 +154,18 @@ sections in the preparation document are document sections, not gate numbers.
 
 ## 3. Approved staging frontend and API domains
 
-**Approval status: COMPLETE — owner reported; evidence not recorded**
+**Approval status: PARTIAL — owner approval reported; exact frontend evidence unrecorded**
 
 - **Why approval is required:** `CORS_ORIGIN` and `PUBLIC_SITE_URL` require
   exact trusted HTTPS origins. The frontend's public
   `PUBLIC_API_BASE_URL` must identify the staging API without a path or
   credentials. Initial staging can use provider-assigned HTTPS hostnames to
   avoid a DNS change.
-- **Details to verify:** Exact staging frontend and API origins and whether
-  provider-assigned hostnames are sufficient are not recorded here. Custom
-  staging subdomains require separate DNS and TLS approval.
+- **Details to verify:** The intended Render API currently uses the provider-
+  assigned origin `https://propinet-global-staging-1208.onrender.com`. The exact
+  separate Netlify staging frontend origin remains unrecorded, as does owner
+  confirmation that provider-assigned hostnames are sufficient. Custom staging
+  subdomains require separate DNS and TLS approval.
 - **Risks if unresolved:** CORS or password-reset links may fail; production
   origins could accidentally receive staging traffic; custom-domain
   configuration could affect live DNS; a frontend preview could expose or call
@@ -175,6 +177,13 @@ sections in the preparation document are document sections, not gate numbers.
 - **Evidence/record required:** Approved frontend origin, API origin,
   `PUBLIC_API_BASE_URL`, CORS list, and whether custom DNS is excluded or
   separately authorized.
+
+The Render backup scheduler runs its first cycle immediately after successful
+startup. Before authorizing a retry, record a separate approval for
+`STAGING_BACKUP_R2_WRITE_APPROVED=true` only after confirming the exact staging
+R2 destination, prefix, credential scope, alert recipient and independently
+held age private identity. The code-level attestation prevents an accidental
+unapproved write but does not prove Cloudflare permissions or account isolation.
 
 ## 4. Named staging operators, MFA and access controls
 
@@ -532,8 +541,10 @@ sections in the preparation document are document sections, not gate numbers.
   published pricing lists $7/month for the selected compute tier and
   $0.25/GB/month for a persistent disk: a 1 GB disk yields an estimated
   $7.25/month before workspace fees, taxes and usage overages. Actual total
-  costs remain unverified. A read-only service listing showed no services;
-  no staging environment variables or secret values have been verified.
+  costs remain unverified. A 5 December read-only service listing showed no
+  services in the then-accessible workspace; it does not establish the current
+  inventory. The later owner-reported staging service and its environment
+  settings require independent verification.
 - **Release verification at pre-push review:** Local commit
   `c4019f011f18f571b8d2d9f1911d8631ea7ef002` contained the JWT test fix.
   Earlier local tests passed on Node 22 and Node 24, including the formerly

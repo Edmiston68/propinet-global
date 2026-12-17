@@ -174,8 +174,10 @@ test('external freshness command uses the Resend adapter and suppresses repeated
   const env = {
     PATH: process.env.PATH, NODE_ENV: 'production', NODE_OPTIONS: `--require=${mock}`,
     ADMIN_EMAIL: 'admin@propinet.test', RESEND_API_KEY: 'synthetic-key', EMAIL_FROM: 'noreply@propinet.test',
-    STAGING_EMAIL_ONLY: 'true', AUTHENTICATION_ENABLED: 'false', MARKETPLACE_ENABLED: 'false',
-    ENQUIRIES_ENABLED: 'false', PAYMENTS_ENABLED: 'false', BACKUP_ALERT_EMAIL: 'operator@example.test',
+    STAGING_EMAIL_ONLY: 'true', STAGING_EMAIL_PROVIDER_ISOLATION_APPROVED: 'true',
+    STAGING_EMAIL_ALLOWLIST: 'admin@propinet.test',
+    AUTHENTICATION_ENABLED: 'false', MARKETPLACE_ENABLED: 'false',
+    ENQUIRIES_ENABLED: 'false', PAYMENTS_ENABLED: 'false', BACKUP_ALERT_EMAIL: 'admin@propinet.test',
     BACKUP_ALERT_STATE_DIR: directory, TEST_REQUESTS: requests
   };
   const command = path.resolve(__dirname, '../scripts/check-backup-freshness.js');

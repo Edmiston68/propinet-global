@@ -129,7 +129,7 @@ test('non-development runtimes do not use administrator bootstrap defaults', () 
   assert.equal(validateAdminBootstrapEnvironment({
     NODE_ENV: 'production',
     ADMIN_EMAIL: 'admin@propinet.global',
-    ADMIN_PASSWORD: 'production-password-long-enough'
+    ADMIN_PASSWORD: 'synthetic-password-long-enough'
   }), true);
   assert.equal(validateAdminBootstrapEnvironment(developmentEnvironment()), false);
 });
