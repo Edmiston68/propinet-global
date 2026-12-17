@@ -99,8 +99,7 @@ const validateStagingEnvironment = (settings, expectedApiOrigin, expectedFronten
     const allowedOrigins = parseAllowedOrigins(environment.CORS_ORIGIN, { production: true });
     const frontendOrigin = parseStagingOrigin(expectedFrontendOrigin);
     assert(
-      frontendOrigin !== parseStagingOrigin(expectedApiOrigin)
-      && allowedOrigins.size === 1 && allowedOrigins.has(frontendOrigin),
+      allowedOrigins.size === 1 && allowedOrigins.has(frontendOrigin),
       'CORS does not exactly match the approved staging frontend origin.'
     );
   } catch {
@@ -156,7 +155,6 @@ const triggerAndWait = async ({ hook, apiKey, sha, expectedServiceId, expectedOw
   }
   const origin = parseStagingOrigin(expectedOrigin);
   const frontendOrigin = parseStagingOrigin(expectedFrontendOrigin);
-  if (origin === frontendOrigin) throw new Error('Staging API and frontend origins must be separate.');
   let url;
   try {
     url = new URL(hook);

@@ -65,12 +65,13 @@ required in addition to any staging deployment authorization.
 
 The approved service's four customer and payment feature flags are explicitly
 `false`, satisfying the previously failed email-only startup check. This is
-configuration evidence, not proof of a successful startup. The approved
-frontend origin is still unknown; obtain it from the owner and set the exact
-same HTTPS origin in Render `CORS_ORIGIN` and GitHub's protected
-`STAGING_FRONTEND_ORIGIN`. The current Render CORS origin is a production host.
-The custom production domain and `propinetglobalcom.netlify.app` serve the
-same production frontend; neither is an approved staging frontend.
+configuration evidence, not proof of a successful startup. The existing
+Render service serves its own staging frontend and API. Use
+`https://propinet-global-staging-1208.onrender.com` for Render
+`CORS_ORIGIN`, `PUBLIC_SITE_URL`, and GitHub's protected
+`STAGING_API_ORIGIN` and `STAGING_FRONTEND_ORIGIN`; do not create another
+staging frontend project. The current Render CORS origin is a production
+host and must be corrected before deployment.
 
 The application reads `RESEND_API_KEY`, `EMAIL_FROM` and
 `BACKUP_ALERT_EMAIL`; `RESEND_FROM_EMAIL` and `BACKUP_ALERT_RECIPIENT` are not
@@ -171,8 +172,8 @@ These values use `sync: false` and must never be committed to the Blueprint:
 | `JWT_SECRET` | Secret | Unique staging-only random value, at least 32 characters. |
 | `ADMIN_EMAIL` | Sensitive operational value | The sole owner-approved staging recipient, configured privately. |
 | `ADMIN_PASSWORD` | Secret | Unique staging value, at least 12 characters and at most 1024 UTF-8 bytes. |
-| `CORS_ORIGIN` | Configuration | One exact HTTPS staging frontend origin, matching `STAGING_FRONTEND_ORIGIN`. |
-| `PUBLIC_SITE_URL` | Configuration | Leave blank for now; reset links require a trusted staging frontend origin if separately approved. |
+| `CORS_ORIGIN` | Configuration | `https://propinet-global-staging-1208.onrender.com`, matching `STAGING_FRONTEND_ORIGIN`. |
+| `PUBLIC_SITE_URL` | Configuration | `https://propinet-global-staging-1208.onrender.com`. |
 | `TRUST_PROXY` | Configuration | Leave blank for now; any future value requires separate approval and verification of Render's actual proxy path. |
 | `RESEND_API_KEY` | Secret | Staging-only email provider key. |
 | `EMAIL_FROM` | Controlled configuration | Verified staging sender. |
@@ -213,8 +214,8 @@ API key. Email-only staging backups require the bundled alert adapter; custom
 Operators must also verify privately that the configured recipient is the
 approved address; the application does not hard-code that address.
 
-The protected GitHub `staging` environment must also provide
-`STAGING_FRONTEND_ORIGIN` as the exact approved Netlify staging HTTPS origin.
+The protected GitHub `staging` environment must provide the same existing
+Render HTTPS origin for `STAGING_API_ORIGIN` and `STAGING_FRONTEND_ORIGIN`.
 Before triggering Render, deployment preflight compares it with
 `CORS_ORIGIN` and rejects a missing, additional, or production frontend origin.
 Staging startup also rejects the known production frontend and API hostnames,
@@ -222,12 +223,11 @@ including trailing-dot and alternate-port forms, before opening SQLite.
 If `PUBLIC_SITE_URL` is configured, it must exactly match the same staging
 frontend origin.
 
-For an authorized staging frontend build, set the public Netlify build variable
-`PUBLIC_API_BASE_URL` to the approved Render staging service's exact HTTPS
-origin, without `/api` or a trailing path. Keep it separate from production
-and do not put backend secrets in Netlify. The build writes this origin to
-`api-config.js`; browser requests append `/api`. After a separately authorized
-deployment, the staging verifier checks that file, API readiness, CORS origin
+The Render Docker service serves the staging frontend directly. Its
+`/api-config.js` intentionally publishes an empty API base, so browser requests
+use same-origin `/api`. Do not create another Netlify staging site or change
+the production Netlify site. After a separately authorized deployment, the
+staging verifier checks that file, API readiness, CORS origin
 and browser preflight for the supported methods and authorization/JSON headers.
 
 `STAGING_BACKUP_R2_WRITE_APPROVED` is intentionally fail-closed. If it is
@@ -363,7 +363,7 @@ environment values:
 
 ```sh
 STAGING_API_ORIGIN=https://propinet-global-staging-1208.onrender.com
-STAGING_FRONTEND_ORIGIN=https://<approved-separate-staging-netlify-site>
+STAGING_FRONTEND_ORIGIN=https://propinet-global-staging-1208.onrender.com
 
 curl -fsS "$STAGING_API_ORIGIN/api/health"
 curl -fsS "$STAGING_API_ORIGIN/api/ready"
@@ -681,7 +681,7 @@ remain unverified.
 | Region configuration unverified | Record the rationale for owner-selected Frankfurt. | Render service configuration and evidence record. |
 | Plan capacity unverified | Verify the owner-selected Starter plan and workload capacity. | Render service plan and capacity evidence. Review costs and monitoring separately; an estimate alone is not a Gate 11 blocker. |
 | Release revision and CI | Verify the reviewed release branch and its exact revision. | Exact commit/revision and passing CI result. |
-| Staging frontend origin unknown | Provision/approve a separate Netlify staging context without production secrets, then record its exact origin in `STAGING_FRONTEND_ORIGIN`; configure the matching Render `CORS_ORIGIN` and, when used, `PUBLIC_SITE_URL`. | Exact HTTPS origin, matching Render CORS configuration and generated public API configuration. |
+| Staging frontend origin unknown | Use the existing Render service origin for both frontend and API; record it in `STAGING_FRONTEND_ORIGIN`, `CORS_ORIGIN`, and `PUBLIC_SITE_URL`. Do not create another staging project. | Same-origin Render frontend/API configuration and generated `/api-config.js` use an empty API base. |
 | Staging secrets absent or unverified | Privately configure separate JWT/admin/email values; leave SMS outstanding. The workflow validates their presence and format without printing values, and validates the public age recipient with `age` before triggering deployment. | Redacted environment register and successful production-mode staging startup. |
 | Proxy policy unknown | Inspect Render forwarded-header behavior without assuming a hop count. | Rate-limit and forwarded-HTTPS edge tests. |
 | Off-volume recovery unverified | Approve R2, or separately review implementation and explicitly approve an alternative destination; approve retention, restricted access and costs, and establish separate key custody and recovery. The workflow validates R2 and encryption-setting presence and syntax before deployment, but does not contact R2. | Real transfer and later retrieval, protected checksums, and independent isolated restore without the original volume. |

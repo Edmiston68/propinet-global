@@ -137,8 +137,7 @@ test('standalone staging verification rejects production origins before making r
   for (const [origin, frontendOrigin] of [
     ['https://api.propinetglobal.com.:8443', approved.expectedFrontendOrigin],
     [approved.expectedOrigin, 'https://www.propinetglobal.com:8443'],
-    [approved.expectedOrigin, 'https://propinetglobalcom.netlify.app'],
-    [approved.expectedOrigin, approved.expectedOrigin]
+    [approved.expectedOrigin, 'https://propinetglobalcom.netlify.app']
   ]) {
     let requests = 0;
     await assert.rejects(verifyReadyDeployment({
@@ -314,6 +313,14 @@ test('staging environment preflight validates startup, backup and isolation sett
     approved.expectedOrigin,
     approved.expectedFrontendOrigin
   ));
+  const sameOrigin = new Map(valid);
+  sameOrigin.set('CORS_ORIGIN', approved.expectedOrigin);
+  sameOrigin.set('PUBLIC_SITE_URL', approved.expectedOrigin);
+  assert.doesNotThrow(() => validateStagingEnvironment(
+    sameOrigin,
+    approved.expectedOrigin,
+    approved.expectedOrigin
+  ));
   for (const [name, value] of [
     ['JWT_SECRET', 'replace-with-placeholder'],
     ['CORS_ORIGIN', 'http://frontend.example.test'],
@@ -397,6 +404,61 @@ test('staging environment preflight validates startup, backup and isolation sett
       new RegExp(name)
     );
   }
+});
+
+test('staging verifier accepts the Render frontend and API on one origin', async () => {
+  const origin = 'https://staging.example.test';
+  const fetchImpl = async (url, options = {}) => {
+    if (url.endsWith('/api-config.js')) {
+      return new Response('window.PROPINET_API_BASE_URL = "";\n', { status: 200 });
+    }
+    if (options.method === 'OPTIONS') {
+      return new Response(null, {
+        status: 204,
+        headers: {
+          'access-control-allow-origin': origin,
+          'access-control-allow-methods': 'GET,POST,PUT,PATCH,DELETE',
+          'access-control-allow-headers': 'Authorization,Content-Type'
+        }
+      });
+    }
+    if (url.endsWith('/api/launch-config')) {
+      return Response.json({
+        features: { authentication: false, marketplace: false, enquiries: false },
+        investorGroups: { nonBinding: true }
+      });
+    }
+    if (url.endsWith('/api/investment-opportunities')
+      || url.endsWith('/api/monetization/advertisements')) {
+      return Response.json({ feature: 'marketplace' }, { status: 503 });
+    }
+    if (url.endsWith('/api/monetization/catalog')) {
+      return Response.json({
+        payments: {
+          enabled: false, complianceApproved: false,
+          verificationTested: false, investmentFeesCompliant: false
+        }
+      });
+    }
+    if (url.endsWith('/api/monetization/webhooks/paystack')) {
+      return Response.json({ message: 'disabled' }, { status: 503 });
+    }
+    return Response.json(
+      url.endsWith('/api/ready')
+        ? { ok: true, status: 'ready', service: 'propinet-global-api' }
+        : { ok: true, service: 'propinet-global-api' },
+      {
+        headers: url.endsWith('/api/health')
+          ? { 'access-control-allow-origin': origin }
+          : {}
+      }
+    );
+  };
+  const result = await verifyReadyDeployment({
+    origin, frontendOrigin: origin, fetchImpl, attempts: 1, delayMs: 0
+  });
+  assert.equal(result.origin, origin);
+  assert.equal(result.frontendOrigin, origin);
 });
 
 test('successful candidate deployment is verified without redeployment', async () => {

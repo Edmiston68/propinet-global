@@ -83,9 +83,6 @@ const verifyReadyDeployment = async ({
 }) => {
   const checkedOrigin = parseStagingOrigin(origin);
   const checkedFrontendOrigin = parseStagingOrigin(frontendOrigin);
-  if (checkedOrigin === checkedFrontendOrigin) {
-    throw new Error('Staging API and frontend origins must be separate.');
-  }
   if (!Number.isSafeInteger(attempts) || attempts < 1 || !Number.isSafeInteger(delayMs) || delayMs < 0) {
     throw new Error('Positive attempts and a nonnegative delay are required.');
   }
@@ -93,7 +90,8 @@ const verifyReadyDeployment = async ({
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     try {
       const frontendConfig = await requestText(fetchImpl, checkedFrontendOrigin, '/api-config.js');
-      const expectedConfig = `window.PROPINET_API_BASE_URL = ${JSON.stringify(checkedOrigin)};\n`;
+      const expectedApiBaseUrl = checkedFrontendOrigin === checkedOrigin ? '' : checkedOrigin;
+      const expectedConfig = `window.PROPINET_API_BASE_URL = ${JSON.stringify(expectedApiBaseUrl)};\n`;
       if (frontendConfig.body !== expectedConfig) {
         throw new Error('/api-config.js does not target the approved staging API origin.');
       }

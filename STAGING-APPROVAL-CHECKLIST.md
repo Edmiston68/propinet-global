@@ -154,26 +154,24 @@ sections in the preparation document are document sections, not gate numbers.
 
 ## 3. Approved staging frontend and API domains
 
-**Approval status: PARTIAL — owner approval reported; exact frontend evidence unrecorded**
+**Approval status: RESOLVED FOR PREPARATION — existing Render origin selected**
 
 - **Why approval is required:** `CORS_ORIGIN` and `PUBLIC_SITE_URL` require
   exact trusted HTTPS origins. The frontend's public
   `PUBLIC_API_BASE_URL` must identify the staging API without a path or
   credentials. Initial staging can use provider-assigned HTTPS hostnames to
   avoid a DNS change.
-- **Details to verify:** The intended Render API currently uses the provider-
-  assigned origin `https://propinet-global-staging-1208.onrender.com`. The exact
-  separate Netlify staging frontend origin remains unrecorded, as does owner
-  confirmation that provider-assigned hostnames are sufficient. Custom staging
-  subdomains require separate DNS and TLS approval.
+- **Details to verify:** The existing Render service will serve both frontend
+  and API from `https://propinet-global-staging-1208.onrender.com`. No second
+  Netlify staging project is to be created. Custom staging subdomains require
+  separate DNS and TLS approval.
 - **Risks if unresolved:** CORS or password-reset links may fail; production
   origins could accidentally receive staging traffic; custom-domain
   configuration could affect live DNS; a frontend preview could expose or call
   the wrong environment.
-- **Additional spending or external account access:** Render/Netlify account
-  access is required when values are applied. Provider-assigned hostnames may
-  avoid additional domain charges; custom domains require separate DNS/TLS
-  authorization.
+- **Additional spending or external account access:** Render account access is
+  required when values are applied. The provider-assigned hostname avoids a
+  domain change; custom domains require separate DNS/TLS authorization.
 - **Evidence/record required:** Approved frontend origin, API origin,
   `PUBLIC_API_BASE_URL`, CORS list, and whether custom DNS is excluded or
   separately authorized.
