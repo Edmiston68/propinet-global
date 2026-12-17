@@ -3,6 +3,26 @@ const crypto = require('node:crypto');
 const supportedProviders = new Set(['paystack', 'stripe']);
 const supportedCurrencies = new Set(['NGN', 'USD', 'GBP', 'EUR']);
 
+const getPublicSiteUrl = () => {
+  const value = String(process.env.PUBLIC_SITE_URL || '').trim().replace(/\/+$/, '');
+  if (!value) return null;
+  try {
+    const url = new URL(value);
+    const localHttp = url.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(url.hostname);
+    if (
+      (url.protocol !== 'https:' && !localHttp)
+      || url.username
+      || url.password
+      || url.pathname !== '/'
+      || url.search
+      || url.hash
+    ) return null;
+    return url.origin;
+  } catch {
+    return null;
+  }
+};
+
 const paymentConfiguration = () => {
   const provider = String(process.env.BILLING_PROVIDER || '').trim().toLowerCase();
   const providerSupported = supportedProviders.has(provider);
@@ -17,11 +37,15 @@ const paymentConfiguration = () => {
       ? Boolean(process.env.STRIPE_WEBHOOK_SECRET)
       : false;
   const complianceApproved = process.env.PAYMENTS_COMPLIANCE_APPROVED === 'true';
+  const verificationTested = process.env.PAYMENTS_VERIFICATION_TESTED === 'true';
+  const siteConfigured = Boolean(getPublicSiteUrl());
   const enabled = process.env.PAYMENTS_ENABLED === 'true'
     && providerSupported
     && credentialsConfigured
     && webhookConfigured
-    && complianceApproved;
+    && verificationTested
+    && complianceApproved
+    && siteConfigured;
 
   let reason = 'Payments are disabled until provider credentials and compliance approvals are configured.';
   if (process.env.PAYMENTS_ENABLED === 'true' && !providerSupported) {
@@ -30,14 +54,20 @@ const paymentConfiguration = () => {
     reason = 'The selected payment provider credentials are not configured.';
   } else if (process.env.PAYMENTS_ENABLED === 'true' && !webhookConfigured) {
     reason = 'A verified payment webhook secret is required before enabling payments.';
+  } else if (process.env.PAYMENTS_ENABLED === 'true' && !verificationTested) {
+    reason = 'Complete and document a successful payment verification test before enabling payments.';
   } else if (process.env.PAYMENTS_ENABLED === 'true' && !complianceApproved) {
     reason = 'PAYMENTS_COMPLIANCE_APPROVED must be explicitly set after compliance review.';
+  } else if (process.env.PAYMENTS_ENABLED === 'true' && !siteConfigured) {
+    reason = 'Configure PUBLIC_SITE_URL as an HTTPS site origin before enabling payments.';
   }
 
   return {
     enabled,
     provider: providerSupported ? provider : null,
     complianceApproved,
+    verificationTested,
+    siteConfigured,
     reason
   };
 };
@@ -45,6 +75,8 @@ const paymentConfiguration = () => {
 const toMinorUnits = (amount) => Math.round(Number(amount) * 100);
 
 const initializePaystack = async ({ transaction, user }) => {
+  const siteUrl = getPublicSiteUrl();
+  if (!siteUrl) throw new Error('PUBLIC_SITE_URL must be configured as a valid HTTPS site origin before checkout can start.');
   const response = await fetch('https://api.paystack.co/transaction/initialize', {
     method: 'POST',
     headers: {
@@ -56,7 +88,7 @@ const initializePaystack = async ({ transaction, user }) => {
       amount: toMinorUnits(transaction.amount),
       currency: transaction.currency,
       reference: transaction.reference,
-      callback_url: `${String(process.env.PUBLIC_SITE_URL || '').replace(/\/+$/, '')}/?billing=complete`,
+      callback_url: `${siteUrl}/?billing=complete`,
       metadata: { transactionReference: transaction.reference }
     })
   });
@@ -68,7 +100,7 @@ const initializePaystack = async ({ transaction, user }) => {
 };
 
 const initializeStripe = async ({ transaction, user }) => {
-  const siteUrl = String(process.env.PUBLIC_SITE_URL || '').replace(/\/+$/, '');
+  const siteUrl = getPublicSiteUrl();
   if (!siteUrl) throw new Error('PUBLIC_SITE_URL must be configured before Stripe checkout can start.');
   const form = new URLSearchParams({
     mode: 'payment',
@@ -100,7 +132,8 @@ const initializeStripe = async ({ transaction, user }) => {
 const initializeCheckout = async (transaction, user) => {
   const configuration = paymentConfiguration();
   if (!configuration.enabled) throw new Error(configuration.reason);
-  if (!supportedCurrencies.has(transaction.currency)) {
+  if (!supportedCurrencies.has(transaction.currency)
+    || (configuration.provider === 'paystack' && transaction.currency !== 'NGN')) {
     throw new Error(`The selected provider does not support ${transaction.currency} in this checkout.`);
   }
   return configuration.provider === 'paystack'

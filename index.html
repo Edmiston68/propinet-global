@@ -11,6 +11,8 @@
     <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
     <link rel="stylesheet" href="styles.css" />
     <script src="api-config.js"></script>
+    <script src="currency-data.js"></script>
+    <script src="phone-data.js"></script>
     <script src="app.js" defer></script>
   </head>
   <body>
@@ -24,6 +26,7 @@
         <a href="#properties" data-nav="rent">Rent</a>
         <a href="#services">Develop</a>
         <a href="#services">Services</a>
+        <a href="#advertising">Advertise</a>
         <a href="#plans">Plans</a>
         <button class="mobile-nav-action" data-action="account">Log in / create account</button>
         <button class="mobile-nav-action" data-action="sell">List a property ↗</button>
@@ -71,13 +74,17 @@
             <span class="field-icon" aria-hidden="true">⌖</span>
             <span class="field-content"><span class="field-label">Location</span><input id="locationSearch" type="search" placeholder="Lagos, Abuja, Port Harcourt..." autocomplete="off" /></span>
           </label>
+          <label class="search-field country-field">
+            <span class="field-icon" aria-hidden="true">◎</span>
+            <span class="field-content"><span class="field-label">Country</span><select id="countryFilter" aria-label="Filter by country"></select></span>
+          </label>
           <label class="search-field type-field">
             <span class="field-icon type-icon" aria-hidden="true">⌂</span>
-            <span class="field-content"><span class="field-label">Property type</span><select id="propertyType"><option value="">Any property type</option><option>House</option><option>Apartment</option><option>Land</option><option>Commercial</option><option>Professional service</option><option>Vehicle</option><option>Machinery</option></select></span>
+            <span class="field-content"><span class="field-label">Property or service type</span><select id="propertyType"><option value="">Any type</option><option>House</option><option>Apartment</option><option>Land</option><option>Commercial</option><option>Professional service</option><option>Builder / developer</option><option>Engineer / architect</option><option>Cleaning service</option><option>Vehicle</option><option>Machinery</option><option>Mechanic / technician</option></select></span>
           </label>
           <label class="search-field price-field">
             <span class="field-icon naira-icon" aria-hidden="true">₦</span>
-            <span class="field-content"><span class="field-label">Max price</span><select id="priceMax"><option value="">Any price</option><option value="25000000">₦25 million</option><option value="50000000">₦50 million</option><option value="100000000">₦100 million</option><option value="250000000">₦250 million</option><option value="500000000">₦500 million</option></select></span>
+            <span class="field-content"><span class="field-label" id="priceMaxLabel">Max price (NGN)</span><select id="priceMax"><option value="">Any price</option><option value="25000000">₦25 million</option><option value="50000000">₦50 million</option><option value="100000000">₦100 million</option><option value="250000000">₦250 million</option><option value="500000000">₦500 million</option></select></span>
           </label>
           <button class="search-submit" type="submit"><span aria-hidden="true">⌕</span> Search</button>
         </form>
@@ -87,8 +94,9 @@
       <section class="listings-section page-section" id="properties">
         <div class="section-heading">
           <div><span class="section-kicker">A GOOD PLACE TO START</span><h2 id="listingHeading">Places worth a closer look</h2><p id="listingSubheading">A few thoughtful finds, selected for you.</p></div>
-          <div class="listing-controls"><span id="resultCount" class="result-count"></span><label class="sort-control"><span class="sr-only">Sort listings</span><select id="sortListings"><option value="featured">Featured</option><option value="price-low">Price: low to high</option><option value="price-high">Price: high to low</option></select></label></div>
+          <div class="listing-controls"><span id="resultCount" class="result-count"></span><label class="currency-control"><span>Display currency</span><select id="displayCurrency" aria-label="Preferred display currency"></select></label><label class="sort-control"><span class="sr-only">Sort listings</span><select id="sortListings"><option value="featured">Featured</option><option value="price-low">Price: low to high</option><option value="price-high">Price: high to low</option></select></label></div>
         </div>
+        <p class="currency-estimate-note" id="currencyEstimateNote" role="status">Listing prices are shown in the property's currency.</p>
         <div class="listing-grid" id="listingGrid" aria-live="polite"></div>
         <p class="sample-disclaimer">Listings, images, prices and contact numbers shown here are sample content, not live offers. Verify ownership, title documents, fees and availability independently.</p>
         <div class="empty-state" id="emptyState" hidden><span class="empty-icon">⌕</span><h3>No exact matches, just yet.</h3><p>Try a nearby location or broaden your search. The right fit can be one filter away.</p><button class="button button-outline" data-action="clear-search">Clear filters</button></div>
@@ -126,6 +134,19 @@
         <p class="dialog-footnote">External opportunities are published only after administrator review and include source attribution. Investment products can involve loss; verify legal terms and risks independently.</p>
       </section>
 
+      <section class="advertising-section page-section" id="advertising" aria-label="Sponsored business campaigns">
+        <div class="section-heading">
+          <div><span class="section-kicker">PARTNER WITH PROPINET GLOBAL</span><h2>Make your business easier to discover.</h2><p>Property and service businesses can submit a sponsored campaign for review. Approved campaigns are billed once, run for 30 days after verified payment, and never auto-renew.</p></div>
+          <button class="button button-outline" data-action="campaign-create">Advertise with us</button>
+        </div>
+        <div class="advertising-placement"><span class="section-kicker">HOMEPAGE PARTNERS</span><div class="advertising-grid" id="homeAdvertisingGrid" aria-live="polite">
+          <p class="plan-loading">Sponsored campaigns from approved partners may appear here.</p>
+        </div></div>
+        <div class="advertising-placement"><span class="section-kicker">PROPERTY AUDIENCE</span><div class="advertising-grid" id="propertyAdvertisingGrid" aria-live="polite">
+          <p class="plan-loading">Sponsored property campaigns may appear here.</p>
+        </div></div>
+      </section>
+
       <section class="plans-section page-section" id="plans" aria-label="Free and premium account plans">
         <div class="section-heading">
           <div><span class="section-kicker">START FREE · GROW WHEN YOU’RE READY</span><h2>Choose the account that fits.</h2><p>Registration and a basic account are always free. Compare professional and investor plans; paid checkout is unavailable until payment and compliance setup is complete.</p></div>
@@ -144,7 +165,7 @@
       <section class="trust-section" id="about">
         <div class="trust-top"><span class="section-kicker">BUILT ON BETTER CONNECTIONS</span><span class="trust-note">Clear information. Real people.<br />A little more confidence at every step.</span></div>
         <div class="trust-grid">
-          <article class="trust-item"><span class="trust-icon verify-icon">✓</span><h3>Verified, not just listed.</h3><p>Listings marked verified are reviewed by our team for ownership and details.</p></article>
+          <article class="trust-item"><span class="trust-icon verify-icon">✓</span><h3>Review is not a guarantee.</h3><p>Our team may review listing information, but review is not proof of ownership, title, legal status, accuracy or availability. Confirm all documents independently.</p></article>
           <article class="trust-item"><span class="trust-icon people-icon">◎</span><h3>People in your corner.</h3><p>Connect directly with owners, agents and professionals who know the work.</p></article>
           <article class="trust-item"><span class="trust-icon move-icon">↗</span><h3>More room to move.</h3><p>Bring property, development and service needs together in one place.</p></article>
         </div>

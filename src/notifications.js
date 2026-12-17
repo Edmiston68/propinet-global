@@ -1,7 +1,21 @@
+const { isProductionEnvironment } = require('./runtime-environment');
+const { normalizeEmail, parseStagingEmailAllowlist } = require('./staging-email-isolation');
+
 const PLACEHOLDER_PATTERN = /^(?:replace-with|your[-_])|your[-_](?:domain|verified)|example\.com/i;
 
 const readValue = (name) => String(process.env[name] || '').trim();
 const configuredValue = (value) => Boolean(value) && !PLACEHOLDER_PATTERN.test(value);
+
+const stagingEmailOnly = () => {
+  const value = readValue('STAGING_EMAIL_ONLY');
+  if (!value || value === 'false') return false;
+  if (value !== 'true' || [
+    'AUTHENTICATION_ENABLED', 'MARKETPLACE_ENABLED', 'ENQUIRIES_ENABLED', 'PAYMENTS_ENABLED'
+  ].some(name => readValue(name) !== 'false')) {
+    throw new Error('STAGING_EMAIL_ONLY requires all customer and payment features explicitly disabled.');
+  }
+  return true;
+};
 
 const normalizePhoneNumber = (value) => {
   let number = String(value || '').trim().replace(/[\s().-]/g, '');
@@ -21,7 +35,7 @@ const getNotificationConfig = () => {
 
   return {
     emailConfigured: configuredValue(emailFrom) && configuredValue(resendApiKey),
-    smsConfigured: configuredValue(twilioAccountSid)
+    smsConfigured: !stagingEmailOnly() && configuredValue(twilioAccountSid)
       && configuredValue(twilioAuthToken)
       && Boolean(twilioFromNumber),
     emailFrom,
@@ -33,13 +47,27 @@ const getNotificationConfig = () => {
 };
 
 const validateProductionConfig = () => {
-  if (process.env.NODE_ENV !== 'production') return;
+  if (!isProductionEnvironment(process.env)) return;
 
   const config = getNotificationConfig();
+  const emailOnly = stagingEmailOnly();
   const missing = [];
   if (!configuredValue(readValue('ADMIN_EMAIL'))) missing.push('a deliverable ADMIN_EMAIL address');
   if (!config.emailConfigured) missing.push('RESEND_API_KEY and EMAIL_FROM');
-  if (!config.smsConfigured) {
+  if (emailOnly && readValue('STAGING_EMAIL_PROVIDER_ISOLATION_APPROVED') !== 'true') {
+    missing.push('STAGING_EMAIL_PROVIDER_ISOLATION_APPROVED=true after staging Resend scope review');
+  }
+  if (emailOnly) {
+    try {
+      const allowlist = parseStagingEmailAllowlist(process.env.STAGING_EMAIL_ALLOWLIST);
+      if (!allowlist.has(normalizeEmail(readValue('ADMIN_EMAIL')))) {
+        missing.push('ADMIN_EMAIL in STAGING_EMAIL_ALLOWLIST');
+      }
+    } catch {
+      missing.push('STAGING_EMAIL_ALLOWLIST containing only approved staging email addresses');
+    }
+  }
+  if (!emailOnly && !config.smsConfigured) {
     missing.push('TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, and TWILIO_FROM_NUMBER');
   }
   if (missing.length) {
@@ -57,10 +85,24 @@ const disabledResult = (channel) => ({
 
 const skippedResult = (channel, reason) => ({ channel, status: 'skipped', reason });
 
-const deliverEmail = async ({ to, subject, text }) => {
+const deliverEmail = async ({ to, subject, text, sensitive = false }) => {
   const config = getNotificationConfig();
   if (!config.emailConfigured) return disabledResult('email');
   if (!to.length) return skippedResult('email', 'no_recipient');
+  if (stagingEmailOnly()) {
+    if (readValue('STAGING_EMAIL_PROVIDER_ISOLATION_APPROVED') !== 'true') {
+      return skippedResult('email', 'isolation_not_approved');
+    }
+    let allowlist;
+    try {
+      allowlist = parseStagingEmailAllowlist(process.env.STAGING_EMAIL_ALLOWLIST);
+    } catch {
+      return skippedResult('email', 'recipient_restrictions_not_configured');
+    }
+    if (to.some(recipient => !allowlist.has(normalizeEmail(recipient)))) {
+      return skippedResult('email', 'recipient_not_allowed');
+    }
+  }
 
   try {
     const response = await fetch('https://api.resend.com/emails', {
@@ -70,13 +112,14 @@ const deliverEmail = async ({ to, subject, text }) => {
         'Content-Type': 'application/json'
       },
       body: JSON.stringify({ from: config.emailFrom, to, subject, text }),
+      redirect: 'error',
       signal: AbortSignal.timeout(10000)
     });
 
     if (!response.ok) throw new Error(`Resend returned HTTP ${response.status}.`);
     return { channel: 'email', status: 'sent' };
   } catch (error) {
-    console.error('Email notification delivery failed.', error.message);
+    console.error('Email notification delivery failed.', sensitive ? 'Provider request failed.' : error.message);
     return { channel: 'email', status: 'failed', reason: 'provider_request_failed' };
   }
 };
@@ -106,6 +149,7 @@ const deliverSms = async ({ to, text }) => {
           'Content-Type': 'application/x-www-form-urlencoded'
         },
         body: form,
+        redirect: 'error',
         signal: AbortSignal.timeout(10000)
       }
     );
@@ -171,11 +215,38 @@ const sendAdminEmailNotification = async ({ subject, text }) => {
   });
 };
 
-const sendUserEmailNotification = async ({ email, subject, text }) => deliverEmail({
+const sendUserEmailNotification = async ({ email, subject, text, sensitive = false }) => deliverEmail({
   to: String(email || '').trim() ? [String(email).trim()] : [],
   subject,
-  text
+  text,
+  sensitive
 });
+
+const sendPasswordResetEmail = async ({ email, token }) => {
+  if (!getNotificationConfig().emailConfigured) return disabledResult('email');
+  let url;
+  try {
+    url = new URL(readValue('PUBLIC_SITE_URL'));
+  } catch {
+    console.error('Password reset delivery requires a valid PUBLIC_SITE_URL.');
+    return skippedResult('email', 'site_url_not_configured');
+  }
+  const localHttp = !isProductionEnvironment(process.env)
+    && url.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(url.hostname);
+  if ((url.protocol !== 'https:' && !localHttp) || url.username || url.password
+    || url.pathname !== '/' || url.search || url.hash) {
+    console.error('Password reset delivery requires a valid PUBLIC_SITE_URL origin.');
+    return skippedResult('email', 'site_url_not_configured');
+  }
+  if (!/^[a-f0-9]{64}$/.test(token)) throw new TypeError('Invalid password reset token.');
+  const link = `${url.origin}/#reset=${token}`;
+  return deliverEmail({
+    to: [email],
+    subject: 'Reset your PROPINET GLOBAL password',
+    text: `To reset your password, open this link within 30 minutes:\n\n${link}\n\nIf you did not request this, you can ignore this message.`,
+    sensitive: true
+  });
+};
 
 const notificationSummary = (successMessage, notifications) => {
   const issues = notifications.filter((notification) => notification.status !== 'sent');
@@ -197,7 +268,9 @@ const logNotificationConfiguration = () => {
     console.warn('Email notifications are disabled; configure RESEND_API_KEY and EMAIL_FROM.');
   }
   if (!config.smsConfigured) {
-    console.warn('SMS notifications are disabled; configure TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, and TWILIO_FROM_NUMBER.');
+    console.warn(stagingEmailOnly()
+      ? 'SMS notifications are disabled in staging email-only mode.'
+      : 'SMS notifications are disabled; configure TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, and TWILIO_FROM_NUMBER.');
   }
 };
 
@@ -216,5 +289,6 @@ module.exports = {
   notificationSummary,
   sendAdminEmailNotification,
   sendEnquiryNotifications,
+  sendPasswordResetEmail,
   sendUserEmailNotification
 };

@@ -1,0 +1,100 @@
+# STAGING PREPARATION ONLY.
+#
+# Prompted values are supplied in the Render dashboard instead of stored here.
+# Confirm the branch points to the reviewed commit and verify its configuration
+# and CI results before any deployment.
+# Automatic service deploys are disabled.
+# Blueprint creation still starts a deployment; do not connect or deploy it
+# while Gate 11 is closed.
+#
+# Do not connect this Blueprint to a production account, custom domain, or
+# production environment. No paid service is created by adding this file.
+
+previews:
+  generation: "off"
+
+services:
+  - type: web
+    name: propinet-global-staging-1208
+    runtime: docker
+    plan: "0.5c-512mb"
+    region: frankfurt
+    branch: "release/staging-2026-12-01"
+    autoDeployTrigger: "off"
+    numInstances: 1
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/ready
+    disk:
+      name: propinet-staging-sqlite
+      mountPath: /app/data
+      sizeGB: 1
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_BACKEND
+        value: sqlite
+      - key: DATABASE_PATH
+        value: /app/data/propinet.db
+      - key: REQUIRED_SQLITE_MOUNT_PATH
+        value: /app/data
+      - key: BACKUP_DIR
+        value: /app/data/backups
+      - key: STAGING_BACKUP_ENABLED
+        value: "true"
+      - key: STAGING_BACKUP_R2_WRITE_APPROVED
+        sync: false
+      - key: BACKUP_AGE_RECIPIENT
+        sync: false
+      - key: BACKUP_ALERT_COMMAND
+        value: /app/scripts/backup-alert.js
+      - key: BACKUP_ALERT_EMAIL
+        sync: false
+      - key: BACKUP_ALERT_STATE_DIR
+        value: /app/data/backups
+      - key: R2_ENDPOINT
+        sync: false
+      - key: R2_BUCKET_NAME
+        sync: false
+      - key: R2_BACKUP_PREFIX
+        sync: false
+      - key: R2_ACCESS_KEY_ID
+        sync: false
+      - key: R2_SECRET_ACCESS_KEY
+        sync: false
+      - key: AUTHENTICATION_ENABLED
+        value: "false"
+      - key: MARKETPLACE_ENABLED
+        value: "false"
+      - key: ENQUIRIES_ENABLED
+        value: "false"
+      - key: PAYMENTS_ENABLED
+        value: "false"
+      - key: PAYMENTS_COMPLIANCE_APPROVED
+        value: "false"
+      - key: PAYMENTS_VERIFICATION_TESTED
+        value: "false"
+      - key: INVESTMENT_FEES_COMPLIANCE_APPROVED
+        value: "false"
+      - key: JWT_SECRET
+        sync: false
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: CORS_ORIGIN
+        sync: false
+      - key: PUBLIC_SITE_URL
+        sync: false
+      - key: TRUST_PROXY
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: EMAIL_FROM
+        sync: false
+      - key: STAGING_EMAIL_ONLY
+        value: "true"
+      - key: STAGING_EMAIL_PROVIDER_ISOLATION_APPROVED
+        sync: false
+      - key: STAGING_EMAIL_ALLOWLIST
+        sync: false
