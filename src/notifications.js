@@ -1,5 +1,8 @@
 const { isProductionEnvironment } = require('./runtime-environment');
-const { normalizeEmail, parseStagingEmailAllowlist } = require('./staging-email-isolation');
+const {
+  normalizeEmail, parseStagingEmailAllowlist, stagingEmailProviderErrors,
+  assertStagingEmailRuntime, STAGING_SERVICE_ID, STAGING_SERVICE_NAME, STAGING_BRANCH
+} = require('./staging-email-isolation');
 
 const PLACEHOLDER_PATTERN = /^(?:replace-with|your[-_])|your[-_](?:domain|verified)|example\.com/i;
 
@@ -8,6 +11,11 @@ const configuredValue = (value) => Boolean(value) && !PLACEHOLDER_PATTERN.test(v
 
 const stagingEmailOnly = () => {
   const value = readValue('STAGING_EMAIL_ONLY');
+  if (process.env.RENDER_SERVICE_ID === STAGING_SERVICE_ID
+    || process.env.RENDER_SERVICE_NAME === STAGING_SERVICE_NAME
+    || process.env.RENDER_GIT_BRANCH === STAGING_BRANCH || value === 'true') {
+    assertStagingEmailRuntime(process.env);
+  }
   if (!value || value === 'false') return false;
   if (value !== 'true' || [
     'AUTHENTICATION_ENABLED', 'MARKETPLACE_ENABLED', 'ENQUIRIES_ENABLED', 'PAYMENTS_ENABLED'
@@ -58,6 +66,7 @@ const validateProductionConfig = () => {
     missing.push('STAGING_EMAIL_PROVIDER_ISOLATION_APPROVED=true after staging Resend scope review');
   }
   if (emailOnly) {
+    missing.push(...stagingEmailProviderErrors(process.env));
     try {
       const allowlist = parseStagingEmailAllowlist(process.env.STAGING_EMAIL_ALLOWLIST);
       if (!allowlist.has(normalizeEmail(readValue('ADMIN_EMAIL')))) {
@@ -90,6 +99,8 @@ const deliverEmail = async ({ to, subject, text, sensitive = false }) => {
   if (!config.emailConfigured) return disabledResult('email');
   if (!to.length) return skippedResult('email', 'no_recipient');
   if (stagingEmailOnly()) {
+    const errors = stagingEmailProviderErrors(process.env);
+    if (errors.length) throw new Error(`Staging email isolation failed: ${errors.join('; ')}.`);
     if (readValue('STAGING_EMAIL_PROVIDER_ISOLATION_APPROVED') !== 'true') {
       return skippedResult('email', 'isolation_not_approved');
     }

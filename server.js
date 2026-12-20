@@ -7,7 +7,7 @@ const {
 } = require('./src/runtime-environment');
 const { assertBackupTransferApproved } = require('./src/backup-transfer-approval');
 const { parseStagingEmailAllowlist, normalizeEmail } = require('./src/staging-email-isolation');
-const { parseAllowedOrigins, assertNotProductionStagingOrigin } = require('./src/origins');
+const { parseAllowedOrigins, assertNotProductionStagingOrigin, assertApprovedStagingOrigin } = require('./src/origins');
 const { createLaunchFeatureGate, getLaunchFeatures } = require('./src/launch-features');
 const createAsyncDatabase = require('./src/async-database');
 const port = Number(process.env.PORT || 3000);
@@ -20,6 +20,12 @@ const allowedOrigins = parseAllowedOrigins(process.env.CORS_ORIGIN, {
 });
 if (process.env.STAGING_BACKUP_ENABLED === 'true' || String(process.env.STAGING_EMAIL_ONLY || '').trim() === 'true') {
   for (const origin of allowedOrigins) assertNotProductionStagingOrigin(origin);
+  if (productionEnvironment) {
+    if (allowedOrigins.size !== 1 || String(process.env.CORS_ORIGIN || '').split(',').length !== 1) {
+      throw new Error('Staging requires exactly one approved CORS origin.');
+    }
+    assertApprovedStagingOrigin([...allowedOrigins][0]);
+  }
 }
 const express = require('express');
 const cors = require('cors');
@@ -81,7 +87,21 @@ const validateStagingBackupSettings = () => {
 };
 const stagingBackupSettings = validateStagingBackupSettings();
 const stagingBackupPaths = ({ alertCommand }) => {
-  const dataDirectory = require('node:fs').realpathSync(path.dirname(process.env.DATABASE_PATH));
+  const fs = require('node:fs');
+  let directory = path.resolve(path.dirname(process.env.DATABASE_PATH));
+  const missing = [];
+  let dataDirectory;
+  for (;;) {
+    try {
+      dataDirectory = path.join(fs.realpathSync(directory), ...missing);
+      break;
+    } catch (error) {
+      const parent = path.dirname(directory);
+      if (error.code !== 'ENOENT' || parent === directory) throw error;
+      missing.unshift(path.basename(directory));
+      directory = parent;
+    }
+  }
   const backupDirectory = path.join(dataDirectory, 'backups');
   if (alertCommand === path.join(__dirname, 'scripts', 'backup-alert.js')
     && process.env.BACKUP_ALERT_STATE_DIR !== backupDirectory) {
@@ -93,7 +113,7 @@ const stagingBackupPaths = ({ alertCommand }) => {
   }
   return { backupDirectory, exportDirectory: path.join(dataDirectory, 'encrypted-backups') };
 };
-if (stagingBackupSettings && require('node:fs').existsSync(path.dirname(process.env.DATABASE_PATH))) {
+if (stagingBackupSettings) {
   stagingBackupPaths(stagingBackupSettings);
 }
 const db = require('./src/db');

@@ -6,8 +6,8 @@ const {
   validateJwtSecretEnvironment,
   validateAgeRecipient
 } = require('../src/runtime-environment');
-const { parseAllowedOrigins } = require('../src/origins');
-const { normalizeEmail, parseStagingEmailAllowlist } = require('../src/staging-email-isolation');
+const { parseAllowedOrigins, assertApprovedStagingOrigin } = require('../src/origins');
+const { normalizeEmail, parseStagingEmailAllowlist, stagingEmailProviderErrors } = require('../src/staging-email-isolation');
 const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
 
 const expectedServiceName = 'propinet-global-staging-1208';
@@ -74,53 +74,63 @@ const validateStagingEnvironment = (settings, expectedApiOrigin, expectedFronten
     PAYMENTS_VERIFICATION_TESTED: 'false',
     INVESTMENT_FEES_COMPLIANCE_APPROVED: 'false'
   };
-  const invalidFixed = Object.entries(required)
+  const invalidSettings = Object.entries(required)
     .filter(([name, value]) => settings.get(name) !== value)
     .map(([name]) => name);
-  if (invalidFixed.length) failForSettings(invalidFixed);
 
   const environment = Object.fromEntries(settings);
+  for (const [name, value] of [['STAGING_API_ORIGIN', expectedApiOrigin], ['STAGING_FRONTEND_ORIGIN', expectedFrontendOrigin]]) {
+    try {
+      assertApprovedStagingOrigin(parseStagingOrigin(value));
+    } catch {
+      invalidSettings.push(name);
+    }
+  }
   try {
     validateJwtSecretEnvironment(environment);
   } catch {
-    failForSettings(['JWT_SECRET']);
+    invalidSettings.push('JWT_SECRET');
   }
   try {
     validateAdminBootstrapEnvironment(environment);
   } catch {
-    failForSettings(['ADMIN_EMAIL', 'ADMIN_PASSWORD']);
+    invalidSettings.push('ADMIN_EMAIL', 'ADMIN_PASSWORD');
   }
   try {
     parseTrustProxySetting(environment.TRUST_PROXY);
   } catch {
-    failForSettings(['TRUST_PROXY']);
+    invalidSettings.push('TRUST_PROXY');
   }
   try {
     const allowedOrigins = parseAllowedOrigins(environment.CORS_ORIGIN, { production: true });
     const frontendOrigin = parseStagingOrigin(expectedFrontendOrigin);
     assert(
-      allowedOrigins.size === 1 && allowedOrigins.has(frontendOrigin),
+      allowedOrigins.size === 1 && allowedOrigins.has(frontendOrigin)
+        && String(environment.CORS_ORIGIN || '').split(',').length === 1,
       'CORS does not exactly match the approved staging frontend origin.'
     );
   } catch {
-    failForSettings(['CORS_ORIGIN', 'STAGING_FRONTEND_ORIGIN']);
+    invalidSettings.push('CORS_ORIGIN', 'STAGING_FRONTEND_ORIGIN');
   }
   const invalidEmail = [
     !configuredValue(environment.RESEND_API_KEY) && 'RESEND_API_KEY',
     !configuredValue(environment.EMAIL_FROM) && 'EMAIL_FROM',
+    stagingEmailProviderErrors(environment).length && 'RESEND_API_KEY or EMAIL_FROM staging isolation',
     !(configuredValue(environment.ADMIN_EMAIL) && validEmail(environment.ADMIN_EMAIL)) && 'ADMIN_EMAIL',
     !validEmail(environment.BACKUP_ALERT_EMAIL) && 'BACKUP_ALERT_EMAIL'
   ].filter(Boolean);
   try {
     const allowlist = parseStagingEmailAllowlist(environment.STAGING_EMAIL_ALLOWLIST);
-    if (!allowlist.has(normalizeEmail(environment.ADMIN_EMAIL))
-      || !allowlist.has(normalizeEmail(environment.BACKUP_ALERT_EMAIL))) {
-      invalidEmail.push('STAGING_EMAIL_ALLOWLIST');
+    if (!allowlist.has(normalizeEmail(environment.ADMIN_EMAIL))) {
+      invalidEmail.push('ADMIN_EMAIL', 'STAGING_EMAIL_ALLOWLIST');
+    }
+    if (!allowlist.has(normalizeEmail(environment.BACKUP_ALERT_EMAIL))) {
+      invalidEmail.push('BACKUP_ALERT_EMAIL', 'STAGING_EMAIL_ALLOWLIST');
     }
   } catch {
     invalidEmail.push('STAGING_EMAIL_ALLOWLIST');
   }
-  if (invalidEmail.length) failForSettings(invalidEmail);
+  invalidSettings.push(...invalidEmail);
   const invalidBackup = [
     !/^age1\S+$/.test(String(environment.BACKUP_AGE_RECIPIENT || '')) && 'BACKUP_AGE_RECIPIENT',
     !validR2Endpoint(environment.R2_ENDPOINT) && 'R2_ENDPOINT',
@@ -129,19 +139,19 @@ const validateStagingEnvironment = (settings, expectedApiOrigin, expectedFronten
     !validR2Credential(environment.R2_ACCESS_KEY_ID) && 'R2_ACCESS_KEY_ID',
     !validR2Credential(environment.R2_SECRET_ACCESS_KEY) && 'R2_SECRET_ACCESS_KEY'
   ].filter(Boolean);
-  if (invalidBackup.length) failForSettings(invalidBackup);
+  invalidSettings.push(...invalidBackup);
   const prohibited = ['DATABASE_URL', 'LOCAL_POSTGRES_URL', 'LOCAL_POSTGRES_DATABASE',
     'LOCAL_POSTGRES_SCHEMA', 'LOCAL_POSTGRES_ENABLED', 'PAYSTACK_SECRET_KEY',
-    'PAYSTACK_WEBHOOK_SECRET', 'STRIPE_SECRET_KEY', 'STRIPE_WEBHOOK_SECRET']
+    'PAYSTACK_WEBHOOK_SECRET', 'STRIPE_SECRET_KEY', 'STRIPE_WEBHOOK_SECRET',
+    'COR_ORIGIN', 'CORS_ORIGINCOR_ORIGIN']
     .filter(name => settings.has(name));
-  if (prohibited.length) failForSettings(prohibited);
-  if (environment.PUBLIC_SITE_URL) {
-    try {
-      assert(parseOrigin(environment.PUBLIC_SITE_URL) === parseOrigin(expectedFrontendOrigin));
-    } catch {
-      failForSettings(['PUBLIC_SITE_URL']);
-    }
+  invalidSettings.push(...prohibited);
+  try {
+    assert(parseOrigin(environment.PUBLIC_SITE_URL) === parseOrigin(expectedFrontendOrigin));
+  } catch {
+    invalidSettings.push('PUBLIC_SITE_URL');
   }
+  if (invalidSettings.length) failForSettings([...new Set(invalidSettings)]);
 };
 
 const triggerAndWait = async ({ hook, apiKey, sha, expectedServiceId, expectedOwnerId, expectedOrigin,
@@ -155,6 +165,8 @@ const triggerAndWait = async ({ hook, apiKey, sha, expectedServiceId, expectedOw
   }
   const origin = parseStagingOrigin(expectedOrigin);
   const frontendOrigin = parseStagingOrigin(expectedFrontendOrigin);
+  assertApprovedStagingOrigin(origin);
+  assertApprovedStagingOrigin(frontendOrigin);
   let url;
   try {
     url = new URL(hook);
@@ -171,46 +183,62 @@ const triggerAndWait = async ({ hook, apiKey, sha, expectedServiceId, expectedOw
   }
   if (!Number.isSafeInteger(attempts) || attempts < 1) throw new Error('Invalid deployment polling limit.');
   const serviceUrl = `https://api.render.com/v1/services/${expectedServiceId}`;
-  const readService = async endpoint => {
+  const readService = async (endpoint, resource) => {
     let response;
     try {
       response = await fetchImpl(endpoint, {
         headers: { authorization: `Bearer ${apiKey}` },
         redirect: 'error', signal: AbortSignal.timeout(30000)
       });
-      if (!response.ok) throw new Error('Request rejected.');
+    } catch {
+      throw new Error(`Staging isolation preflight failed; Render ${resource} request failed; no deployment was triggered.`);
+    }
+    if (!response.ok) {
+      throw new Error(`Staging isolation preflight failed; Render ${resource} returned HTTP ${response.status}; no deployment was triggered.`);
+    }
+    try {
       return await response.json();
     } catch {
-      throw new Error('Staging isolation preflight failed; no deployment was triggered.');
+      throw new Error(`Staging isolation preflight failed; Render ${resource} returned invalid JSON; no deployment was triggered.`);
     }
   };
-  const details = await readService(serviceUrl);
-  if (!details || details.id !== expectedServiceId || details.ownerId !== expectedOwnerId
-    || details.name !== expectedServiceName || details.type !== 'web_service'
-    || !/^https:\/\/github\.com\/Edmiston68\/propinet-global(?:\.git)?\/?$/i.test(details.repo || '')
-    || details.rootDir !== '' || details.serviceDetails?.runtime !== 'docker'
-    || details.branch !== expectedServiceBranch || details.autoDeploy === 'yes'
-    || details.autoDeployTrigger !== 'off' || details.serviceDetails?.url !== origin
-    || details.serviceDetails?.healthCheckPath !== '/api/ready'
-    || details.serviceDetails?.numInstances !== 1
-    || (details.serviceDetails?.autoscaling != null && details.serviceDetails.autoscaling.enabled !== false)
-    || details.serviceDetails?.disk?.mountPath !== '/app/data'
-    || details.serviceDetails?.disk?.sizeGB !== 1) {
-    throw new Error('Staging isolation preflight failed; no deployment was triggered.');
+  const details = await readService(serviceUrl, 'service');
+  const invalidService = [
+    details?.id !== expectedServiceId && 'service ID',
+    details?.ownerId !== expectedOwnerId && 'owner ID',
+    details?.name !== expectedServiceName && 'service name',
+    details?.type !== 'web_service' && 'service type',
+    !/^https:\/\/github\.com\/Edmiston68\/propinet-global(?:\.git)?\/?$/i.test(details?.repo || '') && 'repository',
+    details?.rootDir !== '' && 'root directory',
+    details?.serviceDetails?.runtime !== 'docker' && 'runtime',
+    details?.branch !== expectedServiceBranch && 'branch',
+    (details?.autoDeploy === 'yes' || details?.autoDeployTrigger !== 'off') && 'auto-deploy',
+    details?.serviceDetails?.url !== origin && 'service origin',
+    details?.serviceDetails?.healthCheckPath !== '/api/ready' && 'health check path',
+    details?.serviceDetails?.numInstances !== 1 && 'instance count',
+    (details?.serviceDetails?.autoscaling != null && details.serviceDetails.autoscaling.enabled !== false) && 'autoscaling',
+    details?.serviceDetails?.disk?.mountPath !== '/app/data' && 'disk mount',
+    details?.serviceDetails?.disk?.sizeGB !== 1 && 'disk size'
+  ].filter(Boolean);
+  if (invalidService.length) {
+    throw new Error(`Staging isolation preflight failed; invalid service settings: ${invalidService.join(', ')}; no deployment was triggered.`);
   }
-  const variables = await readService(`${serviceUrl}/env-vars?limit=100`);
+  const variables = await readService(`${serviceUrl}/env-vars?limit=100`, 'environment variables');
   if (!Array.isArray(variables) || variables.length >= 100) {
-    throw new Error('Staging isolation preflight failed; no deployment was triggered.');
+    throw new Error('Staging isolation preflight failed; Render environment variable list is invalid or incomplete; no deployment was triggered.');
   }
   const settings = new Map();
   for (const item of variables) {
     if (typeof item?.envVar?.key !== 'string' || settings.has(item.envVar.key)) {
-      throw new Error('Staging isolation preflight failed; no deployment was triggered.');
+      throw new Error('Staging isolation preflight failed; Render environment variable list contains an invalid or duplicate key; no deployment was triggered.');
     }
     settings.set(item.envVar.key, item.envVar.value);
   }
   validateStagingEnvironment(settings, expectedOrigin, expectedFrontendOrigin);
-  const groups = await readService(`https://api.render.com/v1/env-groups?ownerId=${expectedOwnerId}&limit=100`);
+  const groups = await readService(
+    `https://api.render.com/v1/env-groups?ownerId=${expectedOwnerId}&limit=100`,
+    'environment groups'
+  );
   if (!Array.isArray(groups) || groups.length >= 100 || groups.some(group =>
     group?.ownerId !== expectedOwnerId || !Array.isArray(group.serviceLinks)
     || group.serviceLinks.some(link => typeof link?.id !== 'string' || link.id === expectedServiceId))) {
@@ -232,7 +260,12 @@ const triggerAndWait = async ({ hook, apiKey, sha, expectedServiceId, expectedOw
     throw new Error('Render queued a deployment without an ID; check the dashboard before retrying.');
   }
   if (response.status !== 200) throw new Error(`Render deploy request returned HTTP ${response.status}.`);
-  const result = await response.json();
+  let result;
+  try {
+    result = await response.json();
+  } catch {
+    throw new Error('Render deploy response was invalid; check the dashboard before retrying.');
+  }
   const deployId = result?.deploy?.id;
   if (!/^dep-[a-zA-Z0-9]+$/.test(deployId || '')) {
     throw new Error('Render returned no valid deployment ID; check the dashboard before retrying.');
@@ -250,7 +283,15 @@ const triggerAndWait = async ({ hook, apiKey, sha, expectedServiceId, expectedOw
       throw new Error('Render deployment status request failed; check the dashboard.');
     }
     if (!deployResponse.ok) throw new Error(`Render deployment status returned HTTP ${deployResponse.status}.`);
-    const deploy = await deployResponse.json();
+    let deploy;
+    try {
+      deploy = await deployResponse.json();
+    } catch {
+      throw new Error('Render deployment status response was invalid; check the dashboard.');
+    }
+    if (!deploy || typeof deploy !== 'object' || Array.isArray(deploy)) {
+      throw new Error('Render deployment status response was invalid; check the dashboard.');
+    }
     if (deploy.id !== deployId || (deploy.commit?.id && deploy.commit.id !== sha)
       || (deploy.status === 'live' && deploy.commit?.id !== sha)) {
       throw new Error('Render deployment ID or commit does not match the approved release.');

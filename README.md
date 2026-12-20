@@ -21,7 +21,7 @@ garbage-collecting native SQLite statements
 The locked `better-sqlite3` version needs a native build on Node 24. Install
 Python 3, `make`, and a C++ compiler (or the equivalent tools for your
 platform) before installing dependencies. After switching Node major versions,
-rebuild the native dependency with `npm run rebuild:native` (`npm rebuild better-sqlite3`). `npm test` runs a `pretest` preflight (`npm run check:native`) that fails fast with this instruction when the binary was built for a different Node version. CI is unaffected because each matrix job runs `npm ci` on its own Node version. The Docker
+rebuild the native dependency with `npm run rebuild:native` (`npm rebuild better-sqlite3`). This replaces the binary for the previous Node major version; to use both versions without rebuilding, use separate dependency installations in isolated checkouts or containers, running `npm ci` with the intended Node version in each. Do not share or hard-link their `node_modules`. `npm test` runs a `pretest` preflight (`npm run check:native`) that fails fast with this instruction when the binary was built for a different Node version. CI is unaffected because each matrix job runs `npm ci` on its own Node version. The Docker
 build installs these tools in a separate dependency-building stage.
 
 Start the app:

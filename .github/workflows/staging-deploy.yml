@@ -40,14 +40,14 @@ jobs:
           ref: ${{ inputs.release_sha }}
       - name: Validate release controls
         run: |
-          test "$CONFIRMATION" = "DEPLOY-STAGING"
-          printf '%s' "$EXPECTED_SHA" | grep -Eq '^[0-9a-f]{40}$'
-          test "$EXPECTED_SHA" = "$(git rev-parse HEAD)"
-          test "$EXPECTED_SHA" = "$(git ls-remote origin refs/heads/release/staging-2026-12-01 | cut -f1)"
-          printf '%s' "$ROLLBACK_SHA" | grep -Eq '^[0-9a-f]{40}$'
-          test "$ROLLBACK_SHA" != "$EXPECTED_SHA"
-          git cat-file -e "${ROLLBACK_SHA}^{commit}"
-          git merge-base --is-ancestor "$ROLLBACK_SHA" "$EXPECTED_SHA"
+          test "$CONFIRMATION" = "DEPLOY-STAGING" || { echo '::error::Staging deployment confirmation is invalid.'; exit 1; }
+          printf '%s' "$EXPECTED_SHA" | grep -Eq '^[0-9a-f]{40}$' || { echo '::error::Release SHA must be a full lowercase commit SHA.'; exit 1; }
+          test "$EXPECTED_SHA" = "$(git rev-parse HEAD)" || { echo '::error::Checked-out commit does not match the release SHA.'; exit 1; }
+          test "$EXPECTED_SHA" = "$(git ls-remote origin refs/heads/release/staging-2026-12-01 | cut -f1)" || { echo '::error::Release SHA does not match the staging branch tip.'; exit 1; }
+          printf '%s' "$ROLLBACK_SHA" | grep -Eq '^[0-9a-f]{40}$' || { echo '::error::Rollback SHA must be a full lowercase commit SHA.'; exit 1; }
+          test "$ROLLBACK_SHA" != "$EXPECTED_SHA" || { echo '::error::Rollback SHA must differ from the release SHA.'; exit 1; }
+          git cat-file -e "${ROLLBACK_SHA}^{commit}" || { echo '::error::Rollback commit is unavailable.'; exit 1; }
+          git merge-base --is-ancestor "$ROLLBACK_SHA" "$EXPECTED_SHA" || { echo '::error::Rollback commit must be an ancestor of the release.'; exit 1; }
           ruby <<'RUBY'
           require 'yaml'
 
@@ -84,15 +84,15 @@ jobs:
             gh api "repos/${GITHUB_REPOSITORY}/actions/runs?head_sha=${EXPECTED_SHA}&event=push&per_page=100" \
               --jq ".workflow_runs | map(select(.path == \".github/workflows/ci.yml\" and .head_sha == \"${EXPECTED_SHA}\" and .conclusion == \"success\")) | .[0].id // empty"
           )"
-          test -n "$ci_run_id"
+          test -n "$ci_run_id" || { echo '::error::No successful push CI run found for the exact release.'; exit 1; }
           test "$(
             gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${ci_run_id}/jobs?per_page=100" \
               --jq '[.jobs[] | select(.conclusion != "success")] | length'
-          )" = "0"
+          )" = "0" || { echo '::error::The exact-release CI run has unsuccessful jobs.'; exit 1; }
           test "$(
             gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${ci_run_id}/jobs?per_page=100" \
               --jq '.jobs | length'
-          )" = "4"
+          )" = "4" || { echo '::error::The exact-release CI run does not have the expected four jobs.'; exit 1; }
       - name: Validate staging connection settings
         env:
           RENDER_STAGING_DEPLOY_HOOK_URL: ${{ secrets.RENDER_STAGING_DEPLOY_HOOK_URL }}
@@ -102,12 +102,29 @@ jobs:
           STAGING_API_ORIGIN: ${{ vars.STAGING_API_ORIGIN }}
           STAGING_FRONTEND_ORIGIN: ${{ vars.STAGING_FRONTEND_ORIGIN }}
         run: |
-          test -n "$RENDER_STAGING_DEPLOY_HOOK_URL"
-          test -n "$RENDER_STAGING_API_KEY"
-          test -n "$RENDER_STAGING_SERVICE_ID"
-          test -n "$RENDER_STAGING_OWNER_ID"
-          node -e "require('./scripts/verify-staging-deployment').parseOrigin(process.env.STAGING_API_ORIGIN)"
-          node -e "require('./scripts/verify-staging-deployment').parseOrigin(process.env.STAGING_FRONTEND_ORIGIN)"
+          missing=()
+          [[ -n "$RENDER_STAGING_DEPLOY_HOOK_URL" ]] || missing+=(RENDER_STAGING_DEPLOY_HOOK_URL)
+          [[ -n "$RENDER_STAGING_API_KEY" ]] || missing+=(RENDER_STAGING_API_KEY)
+          [[ -n "$RENDER_STAGING_SERVICE_ID" ]] || missing+=(RENDER_STAGING_SERVICE_ID)
+          [[ -n "$RENDER_STAGING_OWNER_ID" ]] || missing+=(RENDER_STAGING_OWNER_ID)
+          [[ -n "$STAGING_API_ORIGIN" ]] || missing+=(STAGING_API_ORIGIN)
+          [[ -n "$STAGING_FRONTEND_ORIGIN" ]] || missing+=(STAGING_FRONTEND_ORIGIN)
+          if (( ${#missing[@]} )); then
+            printf '::error::Missing required staging setting: %s\n' "${missing[@]}" >&2
+            exit 1
+          fi
+          node <<'NODE'
+          const { parseStagingOrigin } = require('./scripts/verify-staging-deployment');
+          const { assertApprovedStagingOrigin } = require('./src/origins');
+          for (const name of ['STAGING_API_ORIGIN', 'STAGING_FRONTEND_ORIGIN']) {
+            try {
+              assertApprovedStagingOrigin(parseStagingOrigin(process.env[name]));
+            } catch {
+              console.error(`::error::${name} must be the approved staging service origin.`);
+              process.exitCode = 1;
+            }
+          }
+          NODE
       - name: Install encryption validation tool
         run: |
           sudo -A apt-get update

@@ -1,5 +1,13 @@
 const net = require('node:net');
 
+const approvedStagingOrigin = 'https://propinet-global-staging-1208.onrender.com';
+
+const assertApprovedStagingOrigin = origin => {
+  if (origin !== approvedStagingOrigin) {
+    throw new Error('Staging requires the approved Render service origin.');
+  }
+};
+
 const assertNotProductionStagingOrigin = origin => {
   const hostname = new URL(origin).hostname.replace(/\.$/, '');
   if ([
@@ -55,4 +63,4 @@ const parseAllowedOrigins = (value, { port = 3000, production = false } = {}) =>
   return new Set(origins);
 };
 
-module.exports = { parseAllowedOrigins, assertNotProductionStagingOrigin };
+module.exports = { parseAllowedOrigins, assertNotProductionStagingOrigin, assertApprovedStagingOrigin };

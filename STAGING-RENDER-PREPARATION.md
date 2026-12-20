@@ -70,25 +70,96 @@ Render service serves its own staging frontend and API. Use
 `https://propinet-global-staging-1208.onrender.com` for Render
 `CORS_ORIGIN`, `PUBLIC_SITE_URL`, and GitHub's protected
 `STAGING_API_ORIGIN` and `STAGING_FRONTEND_ORIGIN`; do not create another
-staging frontend project. The current Render CORS origin is a production
-host and must be corrected before deployment.
+staging frontend project. At that time, the Render CORS origin was a
+production host and needed correction before deployment.
+
+Update on 19 December 2026: the configured Render CORS origin was corrected
+to the existing staging service origin. Live verification is still pending
+because the service has no running instance; do not change CORS again without
+new evidence of a defect.
+
+### Existing service configuration checklist
+
+The following reflects the read-only Render and GitHub checks on 19 December
+2026. Reconfirm settings before any separately approved action. Do not record
+recipient addresses, credentials or encryption identities in this document.
+No configuration change or deployment is authorized by this checklist.
+The 20 December saved-variable preflight confirmed the staging public URL,
+single-recipient allowlist alignment and R2 prefix now pass local configuration
+checks; these checks do not verify provider access, recipient ownership, or
+runtime behavior.
+
+- [x] `PUBLIC_SITE_URL` matches the existing staging service origin.
+- [x] `STAGING_EMAIL_ALLOWLIST` contains one recipient matching `ADMIN_EMAIL`
+  and `BACKUP_ALERT_EMAIL`; recipient approval remains a separate check.
+- [x] `R2_BACKUP_PREFIX` passes the candidate's staging-prefix format check;
+  destination isolation and access remain separate checks.
+- [x] `BACKUP_ALERT_STATE_DIR` was verified on 20 December as the absolute path
+  `/app/data/backups`. This is saved-configuration evidence, not proof of
+  successful startup or alert delivery.
+- [ ] Independently verify the staging Resend account, API key scope, sender
+  domain and recipient isolation. Keep
+  `STAGING_EMAIL_PROVIDER_ISOLATION_APPROVED=false` until that verification
+  and explicit approval are complete.
+- [ ] Independently verify the staging R2 account, bucket, prefix, credential
+  scope and separate age recovery-key custody. Keep
+  `STAGING_BACKUP_R2_WRITE_APPROVED=false` until the destination, recovery
+  arrangements and immediate first backup write are explicitly approved.
+- [ ] Add GitHub staging environment secrets
+  `RENDER_STAGING_DEPLOY_HOOK_URL` and `RENDER_STAGING_API_KEY`, and assign
+  a required reviewer. The secrets and reviewer were absent in the last
+  metadata check. Both GitHub staging origin variables already matched the
+  existing service origin.
+- [ ] Review the uncommitted candidate, obtain passing CI for its exact commit,
+  establish an approved viable rollback plan and obtain separate deployment
+  authorization. A rollback SHA alone is not proof of recoverability.
+- [ ] After a separately authorized deployment, verify HTTP 200 readiness,
+  staging notification isolation, persistent storage, independent monitoring,
+  encrypted off-volume backup and isolated restore. These remain unverified.
+
+The last check found the configured age recipient syntactically valid, but
+that does not verify its private key or recovery. Leave `CORS_ORIGIN` unchanged
+unless new evidence identifies a defect. Do not enable Twilio, modify production,
+Netlify or DNS, or create another service. Keep the release frozen while the
+required gates remain open.
 
 The application reads `RESEND_API_KEY`, `EMAIL_FROM` and
 `BACKUP_ALERT_EMAIL`; `RESEND_FROM_EMAIL` and `BACKUP_ALERT_RECIPIENT` are not
-aliases. The service has a Resend key and sender configured, but the
-allowlist is empty, the backup recipient does not match the approved
-administrator recipient, and provider-isolation approval is `false`.
-The latest Resend domain API request returned HTTP 403, so sender-domain
-verification and key scope remain unconfirmed. Verify the staging-only account,
-key scope and sender, then configure the same sole approved address as
-`ADMIN_EMAIL`, `BACKUP_ALERT_EMAIL` and `STAGING_EMAIL_ALLOWLIST`. Set
-`STAGING_EMAIL_PROVIDER_ISOLATION_APPROVED=true` only after that isolation is
-independently verified and approved.
+aliases. The 20 December saved-configuration checks confirmed that the
+allowlist contains one recipient matching both `ADMIN_EMAIL` and
+`BACKUP_ALERT_EMAIL`, and that `EMAIL_FROM` matches the corrected staging
+sender. This does not establish recipient approval or key scope. Verify those
+independently; keep
+`STAGING_EMAIL_PROVIDER_ISOLATION_APPROVED=false` until isolation is verified
+and explicitly approved. Do not change the saved sender or recipients again
+without new evidence of a defect.
+
+A read-only check on 20 December 2026 found
+`mail.staging.propinetglobal.com` verified in `eu-west-1`. The configured key
+successfully listed domains, which a Resend sending-only key cannot do; it is
+therefore not the required domain-restricted sending-only credential. Replace it
+privately with a separately reviewed key before considering the isolation gate.
+
+The staging candidate requires the exact staging sender domain, the approved
+Render service and branch, and a code-pinned SHA-256 fingerprint of an
+independently reviewed staging-only Resend key. The pin list is empty: staging
+email startup and deployment preflight intentionally fail closed. Independently
+verify that the replacement key has
+sending-only access restricted to that domain before reviewing and adding its
+fingerprint in `src/staging-email-isolation.js`. A fingerprint does not itself
+prove provider scope, and key rotation requires a new reviewed pin. Keep both
+provider-isolation and backup-write approvals false until separately authorized.
+The Render environment markers are configuration checks, not a security
+boundary against forged environment variables. Provider-side key restrictions
+remain essential. The bundled email alert adapter also cannot run from an
+independent monitoring host under this runtime restriction; arrange a separate
+approved monitoring channel before relying on off-service alerts.
 
 The R2 endpoint, bucket, credentials and age recipient are configured, but
-remote ownership, access and recovery are unverified. The current prefix has
-a trailing slash rejected by the candidate; use an owner-approved prefix
-beginning with the separate `staging` segment and without a trailing slash.
+remote ownership, access and recovery are unverified. The corrected saved R2
+prefix passes the candidate's staging-prefix format check; this does not prove
+destination isolation or access. A read-only staging-prefix listing on
+20 December 2026 returned HTTP 401; no backup was written.
 Keep `STAGING_BACKUP_R2_WRITE_APPROVED=false` until the exact destination,
 least-privilege scope, costs, recipient, independent recovery-key custody and
 immediate first write are approved. The current R2 adapter also requires this
@@ -161,6 +232,10 @@ application readiness. A locally timed restore is not the complete RTO.
 
 When staging backups are enabled, `BACKUP_DIR`, if set, must be the absolute
 `backups` directory beside the database; a conflicting value prevents startup.
+The bundled alert adapter also requires `BACKUP_ALERT_STATE_DIR` to be that
+same absolute directory, including the leading `/`. The corrected Render
+value was verified on 20 December 2026 as `/app/data/backups`; runtime
+behavior remains unverified.
 The encrypted export directory is `encrypted-backups` beside the database.
 
 ### Prompted privately in the Render dashboard
@@ -173,7 +248,7 @@ These values use `sync: false` and must never be committed to the Blueprint:
 | `ADMIN_EMAIL` | Sensitive operational value | The sole owner-approved staging recipient, configured privately. |
 | `ADMIN_PASSWORD` | Secret | Unique staging value, at least 12 characters and at most 1024 UTF-8 bytes. |
 | `CORS_ORIGIN` | Configuration | `https://propinet-global-staging-1208.onrender.com`, matching `STAGING_FRONTEND_ORIGIN`. |
-| `PUBLIC_SITE_URL` | Configuration | `https://propinet-global-staging-1208.onrender.com`. |
+| `PUBLIC_SITE_URL` | Configuration | Required by deployment preflight; `https://propinet-global-staging-1208.onrender.com`, matching `STAGING_FRONTEND_ORIGIN`. |
 | `TRUST_PROXY` | Configuration | Leave blank for now; any future value requires separate approval and verification of Render's actual proxy path. |
 | `RESEND_API_KEY` | Secret | Staging-only email provider key. |
 | `EMAIL_FROM` | Controlled configuration | Verified staging sender. |
@@ -216,12 +291,11 @@ approved address; the application does not hard-code that address.
 
 The protected GitHub `staging` environment must provide the same existing
 Render HTTPS origin for `STAGING_API_ORIGIN` and `STAGING_FRONTEND_ORIGIN`.
-Before triggering Render, deployment preflight compares it with
-`CORS_ORIGIN` and rejects a missing, additional, or production frontend origin.
-Staging startup also rejects the known production frontend and API hostnames,
-including trailing-dot and alternate-port forms, before opening SQLite.
-If `PUBLIC_SITE_URL` is configured, it must exactly match the same staging
-frontend origin.
+Before triggering Render, deployment preflight requires that exact origin for
+both GitHub origin variables, `CORS_ORIGIN`, and `PUBLIC_SITE_URL`. Production-mode
+staging startup requires it as the sole CORS origin before opening SQLite.
+Requests without an Origin header remain available for same-origin and non-browser
+clients; requests with an Origin header are restricted to the configured origin.
 
 The Render Docker service serves the staging frontend directly. Its
 `/api-config.js` intentionally publishes an empty API base, so browser requests
@@ -272,8 +346,8 @@ Do not configure any of the following in this staging Blueprint:
 3. Identify the reviewed branch containing the complete release candidate and
    verify its exact revision and CI results.
 4. Approve staging operator accounts, secret-manager access and provider MFA.
-5. Define the HTTPS staging frontend origin for `CORS_ORIGIN`. Leave
-   `PUBLIC_SITE_URL` and `TRUST_PROXY` blank for now.
+5. Set `PUBLIC_SITE_URL` to the existing staging service origin shown above.
+   Leave `TRUST_PROXY` unset until the proxy path is independently verified.
 6. Verify the staging Resend account, credential scope and sender/domain; the
    staging recipient is approved, but provider verification and delivery remain
    unconfirmed. Leave Twilio outstanding until separately approved.
@@ -681,7 +755,7 @@ remain unverified.
 | Region configuration unverified | Record the rationale for owner-selected Frankfurt. | Render service configuration and evidence record. |
 | Plan capacity unverified | Verify the owner-selected Starter plan and workload capacity. | Render service plan and capacity evidence. Review costs and monitoring separately; an estimate alone is not a Gate 11 blocker. |
 | Release revision and CI | Verify the reviewed release branch and its exact revision. | Exact commit/revision and passing CI result. |
-| Staging frontend origin unknown | Use the existing Render service origin for both frontend and API; record it in `STAGING_FRONTEND_ORIGIN`, `CORS_ORIGIN`, and `PUBLIC_SITE_URL`. Do not create another staging project. | Same-origin Render frontend/API configuration and generated `/api-config.js` use an empty API base. |
+| Staging frontend live verification pending | Use the existing Render service origin for both frontend and API; leave the corrected `PUBLIC_SITE_URL` and CORS settings unchanged unless new evidence identifies a defect. Do not create another staging project. | Same-origin Render frontend/API configuration and generated `/api-config.js` use an empty API base. |
 | Staging secrets absent or unverified | Privately configure separate JWT/admin/email values; leave SMS outstanding. The workflow validates their presence and format without printing values, and validates the public age recipient with `age` before triggering deployment. | Redacted environment register and successful production-mode staging startup. |
 | Proxy policy unknown | Inspect Render forwarded-header behavior without assuming a hop count. | Rate-limit and forwarded-HTTPS edge tests. |
 | Off-volume recovery unverified | Approve R2, or separately review implementation and explicitly approve an alternative destination; approve retention, restricted access and costs, and establish separate key custody and recovery. The workflow validates R2 and encryption-setting presence and syntax before deployment, but does not contact R2. | Real transfer and later retrieval, protected checksums, and independent isolated restore without the original volume. |

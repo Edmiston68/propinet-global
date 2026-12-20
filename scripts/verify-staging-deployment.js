@@ -91,8 +91,8 @@ const verifyReadyDeployment = async ({
     try {
       const frontendConfig = await requestText(fetchImpl, checkedFrontendOrigin, '/api-config.js');
       const expectedApiBaseUrl = checkedFrontendOrigin === checkedOrigin ? '' : checkedOrigin;
-      const expectedConfig = `window.PROPINET_API_BASE_URL = ${JSON.stringify(expectedApiBaseUrl)};\n`;
-      if (frontendConfig.body !== expectedConfig) {
+      const expectedConfig = `window.PROPINET_API_BASE_URL = ${JSON.stringify(expectedApiBaseUrl)};`;
+      if (frontendConfig.body !== expectedConfig && frontendConfig.body !== `${expectedConfig}\n`) {
         throw new Error('/api-config.js does not target the approved staging API origin.');
       }
       const health = await requestJson(fetchImpl, checkedOrigin, '/api/health', {

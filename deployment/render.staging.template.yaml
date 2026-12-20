@@ -91,7 +91,7 @@ services:
       - key: RESEND_API_KEY
         sync: false
       - key: EMAIL_FROM
-        sync: false
+        value: Propinet Global Staging <notifications@mail.staging.propinetglobal.com>
       - key: STAGING_EMAIL_ONLY
         value: "true"
       - key: STAGING_EMAIL_PROVIDER_ISOLATION_APPROVED

@@ -5,6 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
 const { hasWritableMount, validateSqliteMount } = require('../src/sqlite-mount-check');
+const { verifyReadyDeployment } = require('../scripts/verify-staging-deployment');
 
 test('mount detection requires an exact writable mount, including escaped paths', () => {
   const info = '42 1 0:42 / /app/data rw,nosuid - ext4 /dev/example rw\n'
@@ -76,6 +77,115 @@ test('staging startup rejects production frontend origins before opening SQLite'
     assert.match(result.stderr, /production API hostname or frontend hostname/);
     assert.equal(fs.existsSync(database), false);
   }
+});
+
+test('production-mode staging requires its single approved CORS origin before opening SQLite', t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'propinet-staging-cors-config-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const database = path.join(directory, 'db.sqlite');
+  for (const [cors, extra, expected] of [
+    ['', {}, /requires CORS_ORIGIN/],
+    [undefined, { COR_ORIGIN: 'https://propinet-global-staging-1208.onrender.com' }, /requires CORS_ORIGIN/],
+    [undefined, { CORS_ORIGINCOR_ORIGIN: 'https://propinet-global-staging-1208.onrender.com' }, /requires CORS_ORIGIN/],
+    ['*', {}, /valid HTTP or HTTPS origins/],
+    ['https://other.example.test', {}, /approved Render service origin/],
+    ['https://propinet-global-staging-1208.onrender.com,', {}, /exactly one approved CORS origin/],
+    ['https://propinet-global-staging-1208.onrender.com,https://other.example.test', {}, /exactly one approved CORS origin/]
+  ]) {
+    const result = spawnSync(process.execPath, [path.resolve(__dirname, '../server.js')], {
+      cwd: directory,
+      env: {
+        PATH: process.env.PATH, NODE_ENV: 'production',
+        JWT_SECRET: 'synthetic-unique-secret-for-production-staging-tests',
+        DATABASE_BACKEND: 'sqlite', DATABASE_PATH: database,
+        STAGING_EMAIL_ONLY: 'true', ...(cors === undefined ? {} : { CORS_ORIGIN: cors }), ...extra
+      },
+      encoding: 'utf8',
+      timeout: 10000
+    });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, expected);
+    assert.equal(fs.existsSync(database), false);
+  }
+});
+
+test('staging CORS permits its origin and preflight without enabling customer authentication', async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'propinet-staging-cors-http-'));
+  const origin = 'https://propinet-global-staging-1208.onrender.com';
+  const child = spawn(process.execPath, [path.resolve(__dirname, '../server.js')], {
+    cwd: directory,
+    env: {
+      PATH: process.env.PATH, NODE_ENV: 'production', HOST: '127.0.0.1', PORT: '0',
+      NODE_OPTIONS: `--require=${path.resolve(__dirname, 'fixtures/staging-email-provider.js')}`,
+      RENDER: 'true', RENDER_SERVICE_ID: 'srv-dcbn944ipgvc73fjjv1g',
+      RENDER_GIT_BRANCH: 'release/staging-2026-12-01',
+      JWT_SECRET: 'synthetic-unique-secret-for-production-staging-tests',
+      ADMIN_EMAIL: 'admin@propinet.test', ADMIN_PASSWORD: 'synthetic-password-for-staging-tests',
+      DATABASE_BACKEND: 'sqlite', DATABASE_PATH: path.join(directory, 'db.sqlite'),
+      CORS_ORIGIN: origin, STAGING_EMAIL_ONLY: 'true',
+      STAGING_EMAIL_PROVIDER_ISOLATION_APPROVED: 'true',
+      STAGING_EMAIL_ALLOWLIST: 'admin@propinet.test',
+      RESEND_API_KEY: 're_test', EMAIL_FROM: 'noreply@mail.staging.propinetglobal.com',
+      AUTHENTICATION_ENABLED: 'false', MARKETPLACE_ENABLED: 'false', ENQUIRIES_ENABLED: 'false',
+      PAYMENTS_ENABLED: 'false'
+    },
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', chunk => { stdout += chunk; });
+  child.stderr.on('data', chunk => { stderr += chunk; });
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise(resolve => child.once('close', resolve));
+      child.kill('SIGTERM');
+      await exited;
+    }
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  let port;
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    port = stdout.match(/API running on http:\/\/localhost:(\d+)/)?.[1];
+    if (port || child.exitCode !== null) break;
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  assert.ok(port, `Staging server did not start: ${stderr}`);
+  const base = `http://127.0.0.1:${port}`;
+  const sameOrigin = await fetch(`${base}/api/health`);
+  assert.equal(sameOrigin.status, 200);
+  const preflight = await fetch(`${base}/api/auth/me`, {
+    method: 'OPTIONS',
+    headers: {
+      Origin: origin,
+      'Access-Control-Request-Method': 'GET',
+      'Access-Control-Request-Headers': 'authorization,content-type'
+    }
+  });
+  assert.equal(preflight.status, 204);
+  assert.equal(preflight.headers.get('access-control-allow-origin'), origin);
+  assert.equal(preflight.headers.get('access-control-allow-credentials'), 'true');
+  assert.match(preflight.headers.get('access-control-allow-headers'), /authorization/i);
+  for (const headers of [{ Origin: origin }, { Origin: origin, Authorization: 'Bearer invalid' }]) {
+    const disabledAuth = await fetch(`${base}/api/auth/me`, { headers });
+    assert.equal(disabledAuth.status, 503);
+    assert.equal(disabledAuth.headers.get('access-control-allow-origin'), origin);
+  }
+  for (const deniedOrigin of ['https://propinetglobal.com', 'https://other.example.test', 'null', '*']) {
+    const response = await fetch(`${base}/api/health`, {
+      headers: { Origin: deniedOrigin, Authorization: 'Bearer invalid' }
+    });
+    assert.equal(response.status, 403);
+    assert.equal(response.headers.get('access-control-allow-origin'), null);
+  }
+  const verified = await verifyReadyDeployment({
+    origin, frontendOrigin: origin, attempts: 1,
+    fetchImpl: (url, options) => {
+      const target = new URL(url);
+      assert.equal(target.origin, origin);
+      return fetch(`${base}${target.pathname}${target.search}`, options);
+    }
+  });
+  assert.equal(verified.restrictions.features.authentication, false);
 });
 
 test('staging application starts and stops its scheduler on the SQLite disk', async t => {
@@ -160,10 +270,13 @@ test('production-mode staging starts without Twilio while customer features rema
     cwd: directory,
     env: {
       PATH: `${directory}:${process.env.PATH}`, NODE_ENV: 'production', HOST: '127.0.0.1', PORT: '0',
+      NODE_OPTIONS: `--require=${path.resolve(__dirname, 'fixtures/staging-email-provider.js')}`,
+      RENDER: 'true', RENDER_SERVICE_ID: 'srv-dcbn944ipgvc73fjjv1g',
+      RENDER_GIT_BRANCH: 'release/staging-2026-12-01',
       JWT_SECRET: 'synthetic-unique-secret-for-production-staging-tests',
       ADMIN_EMAIL: 'admin@propinet.test', ADMIN_PASSWORD: 'synthetic-password-for-staging-tests',
-      CORS_ORIGIN: 'https://staging.propinet.test', RESEND_API_KEY: 'synthetic-key',
-      EMAIL_FROM: 'noreply@propinet.test', STAGING_EMAIL_ONLY: 'true',
+      CORS_ORIGIN: 'https://propinet-global-staging-1208.onrender.com', RESEND_API_KEY: 're_test',
+      EMAIL_FROM: 'noreply@mail.staging.propinetglobal.com', STAGING_EMAIL_ONLY: 'true',
       STAGING_EMAIL_PROVIDER_ISOLATION_APPROVED: 'true',
       STAGING_EMAIL_ALLOWLIST: 'admin@propinet.test',
       AUTHENTICATION_ENABLED: 'false', MARKETPLACE_ENABLED: 'false', ENQUIRIES_ENABLED: 'false',
@@ -226,15 +339,39 @@ test('staging startup rejects a backup directory inconsistent with its SQLite di
     };
     require(process.env.TEST_SERVER);
   `;
+  for (const dataDirectory of [directory, path.join(directory, 'new-data')]) {
+    const database = path.join(dataDirectory, 'source.db');
+    const result = spawnSync(process.execPath, ['-e', script], {
+      cwd: directory,
+      env: {
+        PATH: `${directory}:${process.env.PATH}`, TMPDIR: directory, NODE_ENV: 'development',
+        PROPINET_LOCAL_DEVELOPMENT: 'true', HOST: '127.0.0.1', PORT: '0',
+        DATABASE_BACKEND: 'sqlite', DATABASE_PATH: database,
+        STAGING_BACKUP_ENABLED: 'true', STAGING_BACKUP_R2_WRITE_APPROVED: 'true',
+        BACKUP_AGE_RECIPIENT: 'age1synthetic',
+        BACKUP_DIR: path.join(dataDirectory, 'other-backups'),
+        BACKUP_ALERT_COMMAND: alert, TEST_SERVER: server
+      },
+      encoding: 'utf8',
+      timeout: 5000
+    });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /BACKUP_DIR must match the staging SQLite backup directory/);
+    assert.equal(fs.existsSync(database), false);
+  }
+  const alias = path.join(directory, 'alias');
+  fs.symlinkSync(directory, alias);
+  const aliasDirectory = path.join(alias, 'new-aliased-data');
+  const database = path.join(aliasDirectory, 'source.db');
   const result = spawnSync(process.execPath, ['-e', script], {
     cwd: directory,
     env: {
       PATH: `${directory}:${process.env.PATH}`, TMPDIR: directory, NODE_ENV: 'development',
       PROPINET_LOCAL_DEVELOPMENT: 'true', HOST: '127.0.0.1', PORT: '0',
-      DATABASE_BACKEND: 'sqlite', DATABASE_PATH: path.join(directory, 'source.db'),
+      DATABASE_BACKEND: 'sqlite', DATABASE_PATH: database,
       STAGING_BACKUP_ENABLED: 'true', STAGING_BACKUP_R2_WRITE_APPROVED: 'true',
       BACKUP_AGE_RECIPIENT: 'age1synthetic',
-      BACKUP_DIR: path.join(directory, 'other-backups'),
+      BACKUP_DIR: path.join(aliasDirectory, 'backups'),
       BACKUP_ALERT_COMMAND: alert, TEST_SERVER: server
     },
     encoding: 'utf8',
@@ -242,7 +379,41 @@ test('staging startup rejects a backup directory inconsistent with its SQLite di
   });
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /BACKUP_DIR must match the staging SQLite backup directory/);
-  assert.equal(fs.existsSync(path.join(directory, 'source.db')), false);
+  assert.equal(fs.existsSync(database), false);
+});
+
+test('staging startup rejects a relative backup alert state directory before opening SQLite', t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'propinet-staging-alert-path-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(directory, 'age'), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  const server = path.resolve(__dirname, '../server.js');
+  const database = path.join(directory, 'new-data', 'source.db');
+  const script = `
+    const Module = require('node:module');
+    const original = Module._load;
+    Module._load = function(request, parent, isMain) {
+      if (parent?.filename === process.env.TEST_SERVER && request === './scripts/transfer-r2-backup') return { createAdapter() {} };
+      return original.call(this, request, parent, isMain);
+    };
+    require(process.env.TEST_SERVER);
+  `;
+  const result = spawnSync(process.execPath, ['-e', script], {
+    cwd: directory,
+    env: {
+      PATH: `${directory}:${process.env.PATH}`, TMPDIR: directory, NODE_ENV: 'development',
+      PROPINET_LOCAL_DEVELOPMENT: 'true', HOST: '127.0.0.1', PORT: '0',
+      DATABASE_BACKEND: 'sqlite', DATABASE_PATH: database,
+      STAGING_BACKUP_ENABLED: 'true', STAGING_BACKUP_R2_WRITE_APPROVED: 'true',
+      BACKUP_AGE_RECIPIENT: 'age1synthetic', BACKUP_ALERT_EMAIL: 'admin@staging.example.test',
+      BACKUP_ALERT_STATE_DIR: 'app/data/backups',
+      BACKUP_ALERT_COMMAND: path.resolve(__dirname, '../scripts/backup-alert.js'), TEST_SERVER: server
+    },
+    encoding: 'utf8',
+    timeout: 5000
+  });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /BACKUP_ALERT_STATE_DIR must match the private staging backup directory/);
+  assert.equal(fs.existsSync(database), false);
 });
 
 test('bundled recovery alert requires a recipient before staging startup', t => {

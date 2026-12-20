@@ -165,6 +165,7 @@ test('external freshness command uses the Resend adapter and suppresses repeated
   const requests = path.join(directory, 'requests');
   const mock = path.join(directory, 'mock.js');
   fs.writeFileSync(mock, `
+    require(${JSON.stringify(path.resolve(__dirname, 'fixtures/staging-email-provider.js'))});
     global.fetch = async (url, options) => {
       if (url !== 'https://api.resend.com/emails' || options.redirect !== 'error') throw new Error('Unexpected request');
       require('node:fs').appendFileSync(process.env.TEST_REQUESTS, 'sent\\n');
@@ -173,7 +174,10 @@ test('external freshness command uses the Resend adapter and suppresses repeated
   `);
   const env = {
     PATH: process.env.PATH, NODE_ENV: 'production', NODE_OPTIONS: `--require=${mock}`,
-    ADMIN_EMAIL: 'admin@propinet.test', RESEND_API_KEY: 'synthetic-key', EMAIL_FROM: 'noreply@propinet.test',
+    ADMIN_EMAIL: 'admin@propinet.test', RESEND_API_KEY: 're_test',
+    EMAIL_FROM: 'noreply@mail.staging.propinetglobal.com',
+    RENDER: 'true', RENDER_SERVICE_ID: 'srv-dcbn944ipgvc73fjjv1g',
+    RENDER_GIT_BRANCH: 'release/staging-2026-12-01',
     STAGING_EMAIL_ONLY: 'true', STAGING_EMAIL_PROVIDER_ISOLATION_APPROVED: 'true',
     STAGING_EMAIL_ALLOWLIST: 'admin@propinet.test',
     AUTHENTICATION_ENABLED: 'false', MARKETPLACE_ENABLED: 'false',

@@ -1,8 +1,10 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
 const { spawnSync } = require('node:child_process');
+require('./fixtures/staging-email-provider');
 const { parseOrigin, verifyReadyDeployment } = require('../scripts/verify-staging-deployment');
 const { validateAgeRecipient } = require('../src/runtime-environment');
 const {
@@ -17,8 +19,8 @@ const blueprint = fs.readFileSync(path.resolve(__dirname, '../deployment/render.
 const approved = {
   expectedServiceId: 'srv-123',
   expectedOwnerId: 'tea-123',
-  expectedOrigin: 'https://staging.example.test',
-  expectedFrontendOrigin: 'https://frontend.example.test',
+  expectedOrigin: 'https://propinet-global-staging-1208.onrender.com',
+  expectedFrontendOrigin: 'https://propinet-global-staging-1208.onrender.com',
   checkAgeRecipient: () => {}
 };
 const stagingService = {
@@ -48,9 +50,10 @@ const stagingVariables = Object.entries({
   JWT_SECRET: 'synthetic-unique-staging-secret-for-tests',
   ADMIN_EMAIL: 'admin@staging.example.test',
   ADMIN_PASSWORD: 'synthetic-staging-password',
-  CORS_ORIGIN: 'https://frontend.example.test',
-  RESEND_API_KEY: 'synthetic-resend-key',
-  EMAIL_FROM: 'Propinet Staging <staging@example.test>',
+  CORS_ORIGIN: approved.expectedFrontendOrigin,
+  PUBLIC_SITE_URL: approved.expectedFrontendOrigin,
+  RESEND_API_KEY: 're_test',
+  EMAIL_FROM: 'Propinet Staging <notifications@mail.staging.propinetglobal.com>',
   BACKUP_AGE_RECIPIENT: 'age1synthetic',
   BACKUP_ALERT_EMAIL: 'admin@staging.example.test',
   R2_ENDPOINT: `https://${'a'.repeat(32)}.r2.cloudflarestorage.com`,
@@ -101,6 +104,83 @@ test('staging deployment workflow gates on exact-release CI and keeps Render aut
   assert.match(workflow, /apt-get install -y age/);
 });
 
+test('workflow reports missing staging connection settings without exposing values', () => {
+  const match = workflow.match(
+    /      - name: Validate staging connection settings\n[\s\S]*?\n        run: \|\n((?: {10}.*\n)+)/
+  );
+  assert.ok(match, 'Expected the staging connection validation step');
+  const script = match[1].split('\n').map(line => line.slice(10)).join('\n');
+  const settings = {
+    RENDER_STAGING_DEPLOY_HOOK_URL: 'synthetic-hook-value',
+    RENDER_STAGING_API_KEY: 'synthetic-api-key',
+    RENDER_STAGING_SERVICE_ID: 'srv-123',
+    RENDER_STAGING_OWNER_ID: 'tea-123',
+    STAGING_API_ORIGIN: approved.expectedOrigin,
+    STAGING_FRONTEND_ORIGIN: approved.expectedFrontendOrigin
+  };
+  const run = overrides => spawnSync('bash', ['-e', '-o', 'pipefail', '-c', script], {
+    cwd: path.resolve(__dirname, '..'),
+    env: { PATH: process.env.PATH, ...settings, ...overrides },
+    encoding: 'utf8'
+  });
+  assert.equal(run({}).status, 0);
+  for (const name of Object.keys(settings)) {
+    const result = run({ [name]: '' });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, new RegExp(name));
+    assert.doesNotMatch(result.stdout + result.stderr, /synthetic-hook-value|synthetic-api-key/);
+  }
+  const missingSecrets = run({ RENDER_STAGING_DEPLOY_HOOK_URL: '', RENDER_STAGING_API_KEY: '' });
+  assert.match(missingSecrets.stderr, /RENDER_STAGING_DEPLOY_HOOK_URL/);
+  assert.match(missingSecrets.stderr, /RENDER_STAGING_API_KEY/);
+  for (const name of ['STAGING_API_ORIGIN', 'STAGING_FRONTEND_ORIGIN']) {
+    for (const value of ['https://other.example.test', 'https://propinetglobal.com']) {
+      const result = run({ [name]: value });
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, new RegExp(name));
+      assert.doesNotMatch(result.stdout + result.stderr, /synthetic-hook-value|synthetic-api-key/);
+    }
+  }
+});
+
+test('release controls report invalid confirmation and release SHA without exposing inputs', () => {
+  const match = workflow.match(
+    /      - name: Validate release controls\n        run: \|\n((?: {10}.*\n)+)/
+  );
+  assert.ok(match, 'Expected the release control validation step');
+  const script = match[1].split('\n').map(line => line.slice(10)).join('\n');
+  for (const [confirmation, sha, expected] of [
+    ['sensitive-confirmation', 'a'.repeat(40), /confirmation is invalid/],
+    ['DEPLOY-STAGING', 'sensitive-sha', /Release SHA must be/]
+  ]) {
+    const result = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', script], {
+      cwd: path.resolve(__dirname, '..'),
+      env: { PATH: process.env.PATH, CONFIRMATION: confirmation, EXPECTED_SHA: sha, ROLLBACK_SHA: 'b'.repeat(40) },
+      encoding: 'utf8'
+    });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stdout + result.stderr, expected);
+    assert.doesNotMatch(result.stdout + result.stderr, /sensitive-confirmation|sensitive-sha/);
+  }
+});
+
+test('release CI check explains when no successful exact-release run exists', t => {
+  const match = workflow.match(
+    /      - name: Require successful CI for the exact release\n[\s\S]*?\n        run: \|\n((?: {10}.*\n)+)/
+  );
+  assert.ok(match, 'Expected the release CI validation step');
+  const script = match[1].split('\n').map(line => line.slice(10)).join('\n');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'propinet-ci-diagnostic-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(directory, 'gh'), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  const result = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', script], {
+    env: { PATH: `${directory}:${process.env.PATH}`, EXPECTED_SHA: 'a'.repeat(40), GITHUB_REPOSITORY: 'test/repo' },
+    encoding: 'utf8'
+  });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stdout + result.stderr, /No successful push CI run found for the exact release/);
+});
+
 test('deployment trigger rejects missing staging approval before making requests', async () => {
   let requests = 0;
   await assert.rejects(triggerAndWait({
@@ -130,6 +210,19 @@ test('deployment trigger rejects the production API origin before making request
       }), /production API hostname/);
       assert.equal(requests, 0);
     }
+  }
+});
+
+test('deployment trigger rejects unapproved staging origins before making requests', async () => {
+  for (const field of ['expectedOrigin', 'expectedFrontendOrigin']) {
+    let requests = 0;
+    await assert.rejects(triggerAndWait({
+      hook: 'https://api.render.com/deploy/srv-123?key=synthetic',
+      apiKey: 'synthetic-api-key', sha: 'a'.repeat(40), ...approved,
+      [field]: 'https://other-staging.example.test',
+      fetchImpl: async () => { requests += 1; throw new Error('unexpected request'); }
+    }), /approved Render service origin/);
+    assert.equal(requests, 0);
   }
 });
 
@@ -196,6 +289,55 @@ test('deployment trigger rejects linked, incomplete or inaccessible environment 
   }
 });
 
+test('deployment preflight reports sanitized Render inspection failures without posting', async () => {
+  for (const [failure, expected] of [
+    ['status', /environment variables.*HTTP 403/],
+    ['network', /environment variables.*request failed/],
+    ['json', /environment variables.*invalid JSON/]
+  ]) {
+    let posts = 0;
+    await assert.rejects(triggerAndWait({
+      hook: 'https://api.render.com/deploy/srv-123?key=synthetic',
+      apiKey: 'synthetic-api-key', sha: 'a'.repeat(40), ...approved,
+      fetchImpl: async (url, request = {}) => {
+        if (request.method === 'POST') posts += 1;
+        if (!String(url).includes('/env-vars?')) return preflightResponse(url);
+        if (failure === 'network') throw new Error('sensitive provider detail');
+        if (failure === 'json') return new Response('sensitive provider detail');
+        return new Response('sensitive provider detail', { status: 403 });
+      }
+    }), error => {
+      assert.match(error.message, expected);
+      assert.doesNotMatch(error.message, /sensitive provider detail|synthetic-api-key/);
+      return true;
+    });
+    assert.equal(posts, 0);
+  }
+});
+
+test('deployment preflight explains unusable Render environment lists without exposing keys', async () => {
+  for (const [variables, expected] of [
+    [{}, /list is invalid or incomplete/],
+    [[...stagingVariables, stagingVariables[0]], /invalid or duplicate key/],
+    [[{ envVar: { value: 'sensitive-value' } }], /invalid or duplicate key/]
+  ]) {
+    let posts = 0;
+    await assert.rejects(triggerAndWait({
+      hook: 'https://api.render.com/deploy/srv-123?key=synthetic',
+      apiKey: 'synthetic-api-key', sha: 'a'.repeat(40), ...approved,
+      fetchImpl: async (url, request = {}) => {
+        if (request.method === 'POST') posts += 1;
+        return String(url).includes('/env-vars?') ? Response.json(variables) : preflightResponse(url);
+      }
+    }), error => {
+      assert.match(error.message, expected);
+      assert.doesNotMatch(error.message, /sensitive-value|synthetic-api-key/);
+      return true;
+    });
+    assert.equal(posts, 0);
+  }
+});
+
 test('deployment trigger refuses ambiguous, wrong-commit or failed deployments', async () => {
   const sha = 'a'.repeat(40);
   const options = { hook: 'https://api.render.com/deploy/srv-123?key=synthetic', apiKey: 'test', sha, ...approved, attempts: 1 };
@@ -216,6 +358,35 @@ test('deployment trigger refuses ambiguous, wrong-commit or failed deployments',
     }));
   }
   await assert.rejects(triggerAndWait({ ...options, hook: `${options.hook}&ref=other` }), /Valid Render hook/);
+});
+
+test('deployment trigger sanitizes malformed Render responses after posting', async () => {
+  for (const failure of ['trigger', 'status', 'null-status']) {
+    let posts = 0;
+    await assert.rejects(triggerAndWait({
+      hook: 'https://api.render.com/deploy/srv-123?key=synthetic',
+      apiKey: 'synthetic-api-key', sha: 'a'.repeat(40), ...approved,
+      fetchImpl: async (url, request = {}) => {
+        if (request.method === 'POST') {
+          posts += 1;
+          return failure === 'trigger'
+            ? new Response('sensitive provider detail')
+            : Response.json({ deploy: { id: 'dep-123' } });
+        }
+        if (String(url).includes('/deploys/')) {
+          return failure === 'status'
+            ? new Response('sensitive provider detail')
+            : Response.json(null);
+        }
+        return preflightResponse(url);
+      }
+    }), error => {
+      assert.match(error.message, /check the dashboard/i);
+      assert.doesNotMatch(error.message, /sensitive provider detail|synthetic-api-key/);
+      return true;
+    });
+    assert.equal(posts, 1);
+  }
 });
 
 test('deployment trigger rejects mismatched service and unsafe live configuration before POST', async () => {
@@ -251,6 +422,31 @@ test('deployment trigger rejects mismatched service and unsafe live configuratio
     } }));
     assert.equal(posts, 0);
   }
+});
+
+test('service preflight identifies invalid fields without exposing provider values', async () => {
+  let posts = 0;
+  const service = {
+    ...stagingService,
+    repo: 'sensitive-provider-value',
+    serviceDetails: { ...stagingService.serviceDetails, healthCheckPath: 'sensitive-provider-value' }
+  };
+  await assert.rejects(triggerAndWait({
+    hook: 'https://api.render.com/deploy/srv-123?key=synthetic',
+    apiKey: 'synthetic-api-key',
+    sha: 'a'.repeat(40),
+    ...approved,
+    fetchImpl: async (url, request = {}) => {
+      if (request.method === 'POST') posts += 1;
+      return Response.json(service);
+    }
+  }), error => {
+    assert.match(error.message, /repository/);
+    assert.match(error.message, /health check path/);
+    assert.doesNotMatch(error.message, /sensitive-provider-value|synthetic-api-key/);
+    return true;
+  });
+  assert.equal(posts, 0);
 });
 
 test('deployment trigger rejects an invalid age recipient before POST', async () => {
@@ -324,6 +520,9 @@ test('staging environment preflight validates startup, backup and isolation sett
   for (const [name, value] of [
     ['JWT_SECRET', 'replace-with-placeholder'],
     ['CORS_ORIGIN', 'http://frontend.example.test'],
+    ['CORS_ORIGIN', `${approved.expectedFrontendOrigin},`],
+    ['COR_ORIGIN', 'synthetic-value'],
+    ['CORS_ORIGINCOR_ORIGIN', 'synthetic-value'],
     ['ADMIN_PASSWORD', 'short'],
     ['STAGING_EMAIL_PROVIDER_ISOLATION_APPROVED', 'false'],
     ['STAGING_EMAIL_ALLOWLIST', 'other@example.test'],
@@ -331,6 +530,7 @@ test('staging environment preflight validates startup, backup and isolation sett
     ['RESEND_API_KEY', 'replace-with-resend'],
     ['DATABASE_PATH', ':memory:'],
     ['BACKUP_DIR', '/tmp/backups'],
+    ['BACKUP_ALERT_STATE_DIR', 'app/data/backups'],
     ['STAGING_BACKUP_R2_WRITE_APPROVED', 'false'],
     ['BACKUP_AGE_RECIPIENT', 'invalid'],
     ['R2_ENDPOINT', 'http://example.test'],
@@ -380,18 +580,21 @@ test('staging environment preflight validates startup, backup and isolation sett
       approved.expectedOrigin,
       'https://propinetglobal.com'
     ),
-    /CORS_ORIGIN, STAGING_FRONTEND_ORIGIN/
+    error => /CORS_ORIGIN/.test(error.message) && /STAGING_FRONTEND_ORIGIN/.test(error.message)
   );
-  const wrongSite = new Map(valid);
-  wrongSite.set('PUBLIC_SITE_URL', 'https://other.example.test');
-  assert.throws(
-    () => validateStagingEnvironment(
-      wrongSite,
-      approved.expectedOrigin,
-      approved.expectedFrontendOrigin
-    ),
-    /PUBLIC_SITE_URL/
-  );
+  for (const site of ['https://other.example.test', 'https://propinetglobal.com',
+    'https://api.propinetglobal.com:8443']) {
+    const wrongSite = new Map(valid);
+    wrongSite.set('PUBLIC_SITE_URL', site);
+    assert.throws(
+      () => validateStagingEnvironment(
+        wrongSite,
+        approved.expectedOrigin,
+        approved.expectedFrontendOrigin
+      ),
+      /PUBLIC_SITE_URL/
+    );
+  }
   for (const name of ['R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY']) {
     const placeholderCredential = new Map(valid);
     placeholderCredential.set(name, 'replace-with-secret');
@@ -406,11 +609,102 @@ test('staging environment preflight validates startup, backup and isolation sett
   }
 });
 
+test('real staging preflight blocks deployment until a key fingerprint is reviewed', () => {
+  const script = `
+    const { validateStagingEnvironment } = require('./scripts/trigger-staging-deployment');
+    const settings = new Map(JSON.parse(process.env.TEST_SETTINGS));
+    try {
+      validateStagingEnvironment(settings, process.env.TEST_ORIGIN, process.env.TEST_ORIGIN);
+      process.exitCode = 1;
+    } catch (error) {
+      if (!error.message.includes('RESEND_API_KEY or EMAIL_FROM staging isolation')) process.exitCode = 1;
+      if (error.message.includes('re_test')) process.exitCode = 1;
+    }
+  `;
+  const result = spawnSync(process.execPath, ['-e', script], {
+    cwd: process.cwd(),
+    env: {
+      PATH: process.env.PATH,
+      TEST_SETTINGS: JSON.stringify(stagingVariables.map(({ envVar }) => [envVar.key, envVar.value])),
+      TEST_ORIGIN: approved.expectedOrigin
+    },
+    encoding: 'utf8'
+  });
+  assert.equal(result.status, 0, result.stderr);
+});
+
+test('preflight reports all configuration categories without exposing values or triggering deployment', async () => {
+  const invalid = stagingVariables.map(item => {
+    const replacements = {
+      STAGING_BACKUP_R2_WRITE_APPROVED: 'false',
+      STAGING_EMAIL_PROVIDER_ISOLATION_APPROVED: 'false',
+      CORS_ORIGIN: 'https://propinetglobal.com',
+      STAGING_EMAIL_ALLOWLIST: '',
+      R2_BACKUP_PREFIX: 'sensitive-prefix/'
+    };
+    return Object.hasOwn(replacements, item.envVar.key)
+      ? { envVar: { ...item.envVar, value: replacements[item.envVar.key] } } : item;
+  });
+  let posts = 0;
+  await assert.rejects(triggerAndWait({
+    hook: 'https://api.render.com/deploy/srv-123?key=synthetic',
+    apiKey: 'synthetic-api-key', sha: 'a'.repeat(40), ...approved,
+    fetchImpl: async (url, request = {}) => {
+      if (request.method === 'POST') posts += 1;
+      return String(url).includes('/env-vars?') ? Response.json(invalid) : preflightResponse(url);
+    }
+  }), error => {
+    for (const name of ['STAGING_BACKUP_R2_WRITE_APPROVED', 'STAGING_EMAIL_PROVIDER_ISOLATION_APPROVED',
+      'CORS_ORIGIN', 'STAGING_EMAIL_ALLOWLIST', 'R2_BACKUP_PREFIX']) {
+      assert.match(error.message, new RegExp(name));
+    }
+    assert.doesNotMatch(error.message, /sensitive-prefix|synthetic-api-key|propinetglobal\.com/);
+    return true;
+  });
+  assert.equal(posts, 0);
+});
+
+test('preflight rejects missing or empty public site URL before deployment', async () => {
+  for (const value of [undefined, '']) {
+    const variables = value === undefined
+      ? stagingVariables.filter(item => item.envVar.key !== 'PUBLIC_SITE_URL')
+      : stagingVariables.map(item => item.envVar.key === 'PUBLIC_SITE_URL'
+        ? { envVar: { key: 'PUBLIC_SITE_URL', value } } : item);
+    let posts = 0;
+    await assert.rejects(triggerAndWait({
+      hook: 'https://api.render.com/deploy/srv-123?key=synthetic',
+      apiKey: 'synthetic-api-key', sha: 'a'.repeat(40), ...approved,
+      fetchImpl: async (url, request = {}) => {
+        if (request.method === 'POST') posts += 1;
+        return String(url).includes('/env-vars?') ? Response.json(variables) : preflightResponse(url);
+      }
+    }), /PUBLIC_SITE_URL/);
+    assert.equal(posts, 0);
+  }
+});
+
+test('preflight identifies recipient fields that do not match the staging allowlist', () => {
+  const valid = new Map(stagingVariables.map(({ envVar }) => [envVar.key, envVar.value]));
+  for (const name of ['ADMIN_EMAIL', 'BACKUP_ALERT_EMAIL']) {
+    const invalid = new Map(valid);
+    invalid.set(name, 'other@staging.example.test');
+    assert.throws(
+      () => validateStagingEnvironment(invalid, approved.expectedOrigin, approved.expectedFrontendOrigin),
+      error => {
+        assert.match(error.message, new RegExp(name));
+        assert.match(error.message, /STAGING_EMAIL_ALLOWLIST/);
+        assert.doesNotMatch(error.message, /other@staging\.example\.test/);
+        return true;
+      }
+    );
+  }
+});
+
 test('staging verifier accepts the Render frontend and API on one origin', async () => {
   const origin = 'https://staging.example.test';
   const fetchImpl = async (url, options = {}) => {
     if (url.endsWith('/api-config.js')) {
-      return new Response('window.PROPINET_API_BASE_URL = "";\n', { status: 200 });
+      return new Response('window.PROPINET_API_BASE_URL = "";', { status: 200 });
     }
     if (options.method === 'OPTIONS') {
       return new Response(null, {

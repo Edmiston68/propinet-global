@@ -1,7 +1,15 @@
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
 const http = require('node:http');
+const path = require('node:path');
 const { afterEach, test } = require('node:test');
+const { original: stagingProviderErrors, testKey, testHash } = require('./fixtures/staging-email-provider');
+const { assertStagingEmailRuntime } = require('../src/staging-email-isolation');
+const testStagingEnvironment = {
+  RENDER: 'true', RENDER_SERVICE_ID: 'srv-dcbn944ipgvc73fjjv1g',
+  RENDER_GIT_BRANCH: 'release/staging-2026-12-01',
+  NODE_OPTIONS: `--require=${path.resolve(__dirname, 'fixtures/staging-email-provider.js')}`
+};
 
 const deploymentMarkers = [
   'NETLIFY',
@@ -318,9 +326,9 @@ test('production requires configured notification providers and a deliverable ad
 
 test('staging email-only mode requires closed customer gates and never sends SMS', () => {
   const env = {
-    PATH: process.env.PATH, NODE_ENV: 'production',
-    ADMIN_EMAIL: 'admin@propinet.test', RESEND_API_KEY: 'synthetic-key',
-    EMAIL_FROM: 'noreply@propinet.test', STAGING_EMAIL_ONLY: 'true',
+    PATH: process.env.PATH, NODE_ENV: 'production', ...testStagingEnvironment,
+    ADMIN_EMAIL: 'admin@propinet.test', RESEND_API_KEY: testKey,
+    EMAIL_FROM: 'noreply@mail.staging.propinetglobal.com', STAGING_EMAIL_ONLY: 'true',
     STAGING_EMAIL_ALLOWLIST: 'admin@propinet.test',
     STAGING_EMAIL_PROVIDER_ISOLATION_APPROVED: 'true',
     AUTHENTICATION_ENABLED: 'false', MARKETPLACE_ENABLED: 'false',
@@ -395,10 +403,15 @@ test('staging email-only mode sends only to exact allowlisted recipients', async
   const previous = new Map(
     ['STAGING_EMAIL_ONLY', 'STAGING_EMAIL_PROVIDER_ISOLATION_APPROVED',
       'STAGING_EMAIL_ALLOWLIST', 'AUTHENTICATION_ENABLED', 'MARKETPLACE_ENABLED',
-      'ENQUIRIES_ENABLED', 'PAYMENTS_ENABLED']
+      'ENQUIRIES_ENABLED', 'PAYMENTS_ENABLED', 'RENDER', 'RENDER_SERVICE_ID', 'RENDER_GIT_BRANCH']
       .map(name => [name, process.env[name]])
   );
   configureEmail();
+  process.env.RESEND_API_KEY = testKey;
+  process.env.EMAIL_FROM = 'noreply@mail.staging.propinetglobal.com';
+  for (const name of ['RENDER', 'RENDER_SERVICE_ID', 'RENDER_GIT_BRANCH']) {
+    process.env[name] = testStagingEnvironment[name];
+  }
   process.env.STAGING_EMAIL_ONLY = 'true';
   process.env.STAGING_EMAIL_PROVIDER_ISOLATION_APPROVED = 'true';
   process.env.STAGING_EMAIL_ALLOWLIST = 'operator@example.test';
@@ -425,6 +438,61 @@ test('staging email-only mode sends only to exact allowlisted recipients', async
       if (value === undefined) delete process.env[name];
       else process.env[name] = value;
     }
+  }
+});
+
+test('staging provider requires a reviewed key, exact sender domain and approved runtime', () => {
+  const environment = {
+    ...testStagingEnvironment, STAGING_EMAIL_ONLY: 'true',
+    RESEND_API_KEY: testKey, EMAIL_FROM: 'Staging <notifications@mail.staging.propinetglobal.com>'
+  };
+  assert.deepEqual(stagingProviderErrors(environment), [
+    'RESEND_API_KEY must match an independently reviewed staging-only key'
+  ]);
+  assert.deepEqual(stagingProviderErrors(environment, [testHash]), []);
+  for (const sender of [
+    'noreply@propinetglobal.com',
+    'noreply@mail.staging.propinetglobal.com.evil.test',
+    'noreply@mail.staging.propinetglobal.com>',
+    'Staging <noreply@mail.staging.propinetglobal.com'
+  ]) {
+    assert.ok(stagingProviderErrors({ ...environment, EMAIL_FROM: sender }, [testHash]).length);
+  }
+  for (const key of ['', 're_different_key', `${testKey}\n`]) {
+    assert.ok(stagingProviderErrors({ ...environment, RESEND_API_KEY: key }, [testHash]).length);
+  }
+  assert.doesNotThrow(() => assertStagingEmailRuntime(environment));
+  for (const [name, value] of [
+    ['RENDER', 'false'], ['RENDER_SERVICE_ID', 'srv-production'],
+    ['RENDER_GIT_BRANCH', 'main'], ['STAGING_EMAIL_ONLY', 'false']
+  ]) {
+    assert.throws(() => assertStagingEmailRuntime({ ...environment, [name]: value }), /approved Render service/);
+  }
+});
+
+test('real staging startup fails closed without a reviewed key or email-only mode', () => {
+  const env = {
+    PATH: process.env.PATH, NODE_ENV: 'production',
+    RENDER: 'true', RENDER_SERVICE_ID: 'srv-dcbn944ipgvc73fjjv1g',
+    RENDER_GIT_BRANCH: 'release/staging-2026-12-01',
+    ADMIN_EMAIL: 'admin@propinet.test', RESEND_API_KEY: testKey,
+    EMAIL_FROM: 'noreply@mail.staging.propinetglobal.com',
+    STAGING_EMAIL_ONLY: 'true', STAGING_EMAIL_ALLOWLIST: 'admin@propinet.test',
+    STAGING_EMAIL_PROVIDER_ISOLATION_APPROVED: 'true',
+    AUTHENTICATION_ENABLED: 'false', MARKETPLACE_ENABLED: 'false',
+    ENQUIRIES_ENABLED: 'false', PAYMENTS_ENABLED: 'false'
+  };
+  for (const [extra, expected] of [
+    [{}, /independently reviewed staging-only key/],
+    [{ STAGING_EMAIL_ONLY: 'false' }, /approved Render service/],
+    [{ RENDER_SERVICE_ID: 'srv-production' }, /approved Render service/]
+  ]) {
+    const result = spawnSync(process.execPath, ['-e', "require('./src/notifications')"], {
+      cwd: process.cwd(), env: { ...env, ...extra }, encoding: 'utf8'
+    });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, expected);
+    assert.doesNotMatch(result.stderr, new RegExp(testKey));
   }
 });
 
